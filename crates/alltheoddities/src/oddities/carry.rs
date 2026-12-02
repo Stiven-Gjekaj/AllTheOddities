@@ -138,17 +138,14 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     args.extend(rels.iter().map(String::as_str));
     let out = ctx.change("tar", &args)?;
     if !out.success() {
-        bail!("tar failed: {}", out.stderr.trim());
+        bail!("tar failed: {}", out.reason());
     }
     let target = format!("{computer}:");
     let out = ctx.change(&cli, &["file", "cp", &tar_s, &target]);
     let _ = std::fs::remove_file(&tar);
     let out = out?;
     if !out.success() {
-        bail!(
-            "Taildrop could not send to {computer}: {}",
-            out.stderr.trim()
-        );
+        bail!("Taildrop could not send to {computer}: {}", out.reason());
     }
     ctx.say(&format!("Sent to {computer}:"));
     for r in &rels {
@@ -204,7 +201,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
         let t = tar.to_string_lossy().into_owned();
         let out = ctx.change("tar", &["-xf", &t, "-C", &files_s])?;
         if !out.success() {
-            bail!("tar could not unpack {t}: {}", out.stderr.trim());
+            bail!("tar could not unpack {t}: {}", out.reason());
         }
         let _ = std::fs::remove_file(&tar);
     }

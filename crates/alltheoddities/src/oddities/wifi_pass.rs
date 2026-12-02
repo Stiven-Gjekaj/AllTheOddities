@@ -155,10 +155,7 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
         }
     };
     if !out.success() {
-        bail!(
-            "could not read the password of {ssid}: {}",
-            out.stderr.trim()
-        );
+        bail!("could not read the password of {ssid}: {}", out.reason());
     }
     let p = out.stdout.trim().to_owned();
     Ok((!p.is_empty()).then_some(p))

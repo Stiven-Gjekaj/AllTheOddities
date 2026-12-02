@@ -95,7 +95,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
                 None => ctx.remove_file(&path)?,
             }
             let why = match check {
-                Ok(o) => o.stderr.trim().to_owned(),
+                Ok(o) => o.reason(),
                 Err(e) => format!("{e:#}"),
             };
             bail!("the config did not turn off passwords, so odd put back the old one: {why}");

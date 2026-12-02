@@ -273,10 +273,7 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
                 &["write", domain, key, &format!("-{kind}"), &word],
             )?;
             if !out.success() {
-                bail!(
-                    "defaults write {domain} {key} failed: {}",
-                    out.stderr.trim()
-                );
+                bail!("defaults write {domain} {key} failed: {}", out.reason());
             }
         }
         Setting::Sysctl { key, on } => {

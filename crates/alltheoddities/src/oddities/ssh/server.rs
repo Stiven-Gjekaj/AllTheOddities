@@ -26,7 +26,7 @@ pub fn config_path(ctx: &Ctx<'_>) -> PathBuf {
 fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     let out = ctx.change(program, args)?;
     if !out.success() {
-        bail!("{program} {} failed: {}", args.join(" "), out.stderr.trim());
+        bail!("{program} {} failed: {}", args.join(" "), out.reason());
     }
     Ok(())
 }
@@ -68,7 +68,7 @@ fn macos(ctx: &mut Ctx<'_>) -> Result<()> {
         bail!("{FDA_STEPS}");
     }
     if !out.success() {
-        bail!("systemsetup failed: {}", out.stderr.trim());
+        bail!("systemsetup failed: {}", out.reason());
     }
     ctx.say("Remote Login is on.");
     Ok(())
@@ -377,6 +377,25 @@ mod tests {
         );
         enable(&mut t.ctx()).unwrap();
         assert!(!ran(&t, &["netsh", "advfirewall", "firewall", "add"]));
+    }
+
+    #[test]
+    fn windows_a_failed_start_says_why() {
+        let mut t = windows();
+        // sc.exe writes its errors to stdout, and nothing to stderr.
+        t.runner.answer(
+            "sc",
+            &["start"],
+            Output {
+                status: 1067,
+                stdout:
+                    "[SC] StartService FAILED 1067:\r\n\r\nThe process terminated unexpectedly.\r\n"
+                        .into(),
+                stderr: String::new(),
+            },
+        );
+        let err = enable(&mut t.ctx()).unwrap_err().to_string();
+        assert!(err.contains("FAILED 1067"), "{err}");
     }
 
     #[test]

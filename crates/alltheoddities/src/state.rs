@@ -256,7 +256,7 @@ fn undo_one(
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = ctx.change(program, &args)?;
             if !out.success() {
-                anyhow::bail!("it failed: {}", out.stderr.trim());
+                anyhow::bail!("it failed: {}", out.reason());
             }
             Ok(())
         }

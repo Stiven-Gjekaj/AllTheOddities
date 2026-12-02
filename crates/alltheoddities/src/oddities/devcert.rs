@@ -201,7 +201,7 @@ fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
         bail!(
             "{program} {} failed: {}",
             args.first().unwrap_or(&""),
-            out.stderr.trim()
+            out.reason()
         );
     }
     Ok(())

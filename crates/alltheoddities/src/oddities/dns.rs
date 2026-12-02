@@ -220,7 +220,7 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             let out = ctx.query("powershell", &["-NoProfile", "-Command", WINDOWS_READ])?;
             let line = out.stdout.lines().next().unwrap_or("").trim().to_owned();
             let Some((index, ns)) = line.split_once('|') else {
-                bail!("odd cannot find the network in use: {}", out.stderr.trim());
+                bail!("odd cannot find the network in use: {}", out.reason());
             };
             let servers = ns
                 .split([',', ' '])
@@ -303,7 +303,7 @@ fn set(ctx: &mut Ctx<'_>, net: &Network, list: &[String]) -> Result<()> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = ctx.change(&program, &refs)?;
         if !out.success() {
-            bail!("{program} failed: {}", out.stderr.trim());
+            bail!("{program} failed: {}", out.reason());
         }
     }
     Ok(())

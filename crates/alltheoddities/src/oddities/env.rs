@@ -97,7 +97,7 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
         state::record(ctx, NAME, undo)?;
         let out = ctx.change("fish", &["-c", &format!("set -Ux {name} {q}")])?;
         if !out.success() {
-            bail!("fish could not set {name}: {}", out.stderr.trim());
+            bail!("fish could not set {name}: {}", out.reason());
         }
         ctx.say(&format!("{name} is set for each new fish shell."));
         return Ok(());
