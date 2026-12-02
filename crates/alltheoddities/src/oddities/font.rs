@@ -97,7 +97,7 @@ fn unpack(ctx: &mut Ctx<'_>, archive: &Path, work: &Path) -> Result<PathBuf> {
     );
     let out = ctx.change("tar", &["-xf", &a, "-C", &d])?;
     if !out.success() {
-        bail!("tar could not unpack {a}: {}", out.stderr.trim());
+        bail!("tar could not unpack {a}: {}", out.reason());
     }
     Ok(dest)
 }

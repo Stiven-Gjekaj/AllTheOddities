@@ -77,7 +77,7 @@ impl Oddity for DualbootClock {
                     &["set-local-rtc", "1", "--adjust-system-clock"],
                 )?;
                 if !out.success() {
-                    bail!("timedatectl failed: {}", out.stderr.trim());
+                    bail!("timedatectl failed: {}", out.reason());
                 }
                 ctx.say("Linux keeps local time in the hardware clock, as Windows does.");
             }

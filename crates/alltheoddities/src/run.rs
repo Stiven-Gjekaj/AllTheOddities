@@ -35,6 +35,21 @@ impl Output {
     pub fn success(&self) -> bool {
         self.status == 0
     }
+
+    /// Why a command failed, for an error message: its stderr, or its stdout
+    /// when stderr is empty, as `sc.exe` and other Windows tools write their
+    /// errors to stdout. With no text at all, the status.
+    pub fn reason(&self) -> String {
+        let err = self.stderr.trim();
+        let out = self.stdout.trim();
+        if !err.is_empty() {
+            err.to_owned()
+        } else if !out.is_empty() {
+            out.to_owned()
+        } else {
+            format!("it ended with status {}", self.status)
+        }
+    }
 }
 
 /// Runs a program of the host. The tests use a fake.
@@ -98,5 +113,36 @@ impl Runner for HostRunner {
                 .iter()
                 .any(|s| dir.join(format!("{program}{s}")).is_file())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Output;
+
+    #[test]
+    fn reason_prefers_stderr() {
+        let out = Output {
+            status: 1,
+            stdout: "noise\n".into(),
+            stderr: " broken \n".into(),
+        };
+        assert_eq!(out.reason(), "broken");
+    }
+
+    #[test]
+    fn reason_falls_back_to_stdout() {
+        let out = Output {
+            status: 1067,
+            stdout: "[SC] StartService FAILED 1067:\n\nThe process terminated unexpectedly.\n"
+                .into(),
+            stderr: String::new(),
+        };
+        assert!(out.reason().contains("FAILED 1067"));
+    }
+
+    #[test]
+    fn reason_gives_the_status_with_no_text() {
+        assert_eq!(Output::fail(5, "").reason(), "it ended with status 5");
     }
 }

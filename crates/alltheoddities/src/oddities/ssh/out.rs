@@ -123,11 +123,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
 fn chmod(ctx: &mut Ctx<'_>, mode: &str, path: &Path) -> Result<()> {
     let out = ctx.change("chmod", &[mode, &path.to_string_lossy()])?;
     if !out.success() {
-        bail!(
-            "chmod {mode} {} failed: {}",
-            path.display(),
-            out.stderr.trim()
-        );
+        bail!("chmod {mode} {} failed: {}", path.display(), out.reason());
     }
     Ok(())
 }

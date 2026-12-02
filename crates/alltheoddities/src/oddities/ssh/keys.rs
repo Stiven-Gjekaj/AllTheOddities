@@ -100,7 +100,7 @@ fn protect(ctx: &mut Ctx<'_>, path: &Path) -> Result<()> {
                 ],
             )?;
             if !out.success() {
-                bail!("icacls failed: {}", out.stderr.trim());
+                bail!("icacls failed: {}", out.reason());
             }
         }
         return Ok(());

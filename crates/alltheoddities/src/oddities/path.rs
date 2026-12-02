@@ -172,7 +172,7 @@ fn fish_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
     )?;
     let out = ctx.change("fish", &["-c", &format!("fish_add_path -U -- {q}")])?;
     if !out.success() {
-        bail!("fish_add_path failed: {}", out.stderr.trim());
+        bail!("fish_add_path failed: {}", out.reason());
     }
     ctx.say(&format!("{dir} is on PATH in each new fish shell."));
     Ok(())

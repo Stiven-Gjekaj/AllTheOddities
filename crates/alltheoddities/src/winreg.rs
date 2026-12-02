@@ -34,7 +34,7 @@ pub fn write(ctx: &mut Ctx<'_>, key: &str, name: &str, kind: &str, data: &str) -
         &["add", key, "/v", name, "/t", kind, "/d", data, "/f"],
     )?;
     if !out.success() {
-        bail!("reg add {key} {name} failed: {}", out.stderr.trim());
+        bail!("reg add {key} {name} failed: {}", out.reason());
     }
     Ok(())
 }

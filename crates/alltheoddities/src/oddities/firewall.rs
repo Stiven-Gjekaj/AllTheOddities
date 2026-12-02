@@ -74,11 +74,7 @@ impl Oddity for Firewall {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = ctx.change(&program, &refs)?;
             if !out.success() {
-                bail!(
-                    "{program} failed: {}{}",
-                    out.stderr.trim(),
-                    out.stdout.trim()
-                );
+                bail!("{program} failed: {}{}", out.reason(), out.stdout.trim());
             }
         }
         let word = if open { "open" } else { "closed" };

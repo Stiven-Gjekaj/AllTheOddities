@@ -234,10 +234,7 @@ fn start_daemon(ctx: &mut Ctx<'_>, cli: &str) -> Result<()> {
     if unit {
         let out = ctx.change("systemctl", &["start", "tailscaled"])?;
         if !out.success() {
-            bail!(
-                "systemctl could not start tailscaled: {}",
-                out.stderr.trim()
-            );
+            bail!("systemctl could not start tailscaled: {}", out.reason());
         }
     } else {
         // Userspace networking needs no TUN device and no change to the
@@ -258,7 +255,7 @@ fn start_daemon(ctx: &mut Ctx<'_>, cli: &str) -> Result<()> {
             ],
         )?;
         if !out.success() {
-            bail!("odd could not start tailscaled: {}", out.stderr.trim());
+            bail!("odd could not start tailscaled: {}", out.reason());
         }
     }
     if ctx.dry_run {
@@ -395,7 +392,7 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     let out = ctx.change(&cli, &refs)?;
     drop(guard);
     if !out.success() {
-        bail!("tailscale up failed: {}", out.stderr.trim());
+        bail!("tailscale up failed: {}", out.reason());
     }
 
     let status = ctx.query(&cli, &["status", "--json"])?;

@@ -149,7 +149,7 @@ pub fn windows_line(args: &[String]) -> String {
 fn ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     let out = ctx.change(program, args)?;
     if !out.success() {
-        bail!("{program} failed: {}", out.stderr.trim());
+        bail!("{program} failed: {}", out.reason());
     }
     Ok(())
 }
