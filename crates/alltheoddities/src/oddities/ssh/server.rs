@@ -133,15 +133,72 @@ fn linux(ctx: &mut Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
+/// The program of a service, from the text of `sc qc`.
+fn service_binary(qc: &str) -> Option<&str> {
+    qc.lines()
+        .find_map(|l| l.trim().strip_prefix("BINARY_PATH_NAME"))
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, path)| path.trim().trim_matches('"'))
+        .filter(|path| !path.is_empty())
+}
+
+/// Adds the OpenSSH server of Windows. When Windows cannot add it, as on a
+/// Windows where the feature was removed, winget installs Win32-OpenSSH.
+fn windows_install(ctx: &mut Ctx<'_>) -> Result<()> {
     let state = ctx.query("powershell", &["-NoProfile", "-Command", CAPABILITY_STATE])?;
-    if !state.stdout.contains("Installed") {
-        ctx.say("Windows adds the OpenSSH server. This can take a few minutes.");
-        run_ok(
-            ctx,
-            "powershell",
-            &["-NoProfile", "-Command", CAPABILITY_ADD],
-        )?;
+    if state.stdout.contains("Installed") {
+        return Ok(());
+    }
+    ctx.say("Windows adds the OpenSSH server. This can take a few minutes.");
+    let args = ["-NoProfile", "-Command", CAPABILITY_ADD];
+    let out = ctx.change("powershell", &args)?;
+    if out.success() {
+        return Ok(());
+    }
+    let failed = format!("powershell {} failed: {}", args.join(" "), out.reason());
+    if !ctx.runner.on_path("winget") {
+        bail!("{failed}");
+    }
+    ctx.say(&format!(
+        "Windows could not add the OpenSSH server ({}). winget installs \
+         Win32-OpenSSH (Microsoft.OpenSSH.Preview) instead.",
+        out.reason()
+    ));
+    let out = ctx.change(
+        "winget",
+        &[
+            "install",
+            "--id",
+            "Microsoft.OpenSSH.Preview",
+            "-e",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ],
+    )?;
+    if !out.success() {
+        bail!(
+            "{failed}, and winget could not install Win32-OpenSSH: {}",
+            out.reason()
+        );
+    }
+    ctx.say(r"winget installed Win32-OpenSSH in C:\Program Files\OpenSSH.");
+    Ok(())
+}
+
+fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
+    // An sshd service may be there without the Windows feature, as with
+    // Win32-OpenSSH from winget or its MSI. Then odd uses that one.
+    let has_service = ctx
+        .query("sc", &["query", "sshd"])
+        .is_ok_and(|o| o.success());
+    if has_service {
+        let qc = ctx.query("sc", &["qc", "sshd"]).ok();
+        match qc.as_ref().and_then(|o| service_binary(&o.stdout)) {
+            Some(binary) => ctx.say(&format!("The SSH server is there already: {binary}.")),
+            None => ctx.say("The SSH server (the sshd service) is there already."),
+        }
+    } else {
+        windows_install(ctx)?;
     }
     let running = ctx
         .query("sc", &["query", "sshd"])
@@ -340,6 +397,11 @@ mod tests {
             &["query", "sshd"],
             Output::ok("        STATE              : 1  STOPPED\r\n"),
         );
+        t.runner.answer(
+            "sc",
+            &["qc", "sshd"],
+            Output::ok("        BINARY_PATH_NAME   : C:\\Windows\\System32\\OpenSSH\\sshd.exe\r\n"),
+        );
         t.runner.answer("sc", &["config"], Output::ok(""));
         t.runner.answer("sc", &["start"], Output::ok(""));
         t.runner.answer(
@@ -398,20 +460,122 @@ mod tests {
         assert!(err.contains("FAILED 1067"), "{err}");
     }
 
-    #[test]
-    fn windows_installs_the_server_when_it_is_not_present() {
-        let mut t = windows();
+    /// No sshd service for the first query. After the install the service is
+    /// there, and the next query gets the answer of `windows()`.
+    fn no_sshd_service(t: &TestCtx) {
+        // sc.exe writes its errors to stdout.
+        t.runner.answer_once(
+            "sc",
+            &["query", "sshd"],
+            Output {
+                status: 1060,
+                stdout: "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\r\n\r\n\
+                         The specified service does not exist as an installed service.\r\n"
+                    .into(),
+                stderr: String::new(),
+            },
+        );
+    }
+
+    fn not_present(t: &TestCtx) {
         t.runner.answer(
             "powershell",
             &["-NoProfile", "-Command", CAPABILITY_STATE],
             Output::ok("NotPresent\r\n"),
         );
-        enable(&mut t.ctx()).unwrap();
-        assert!(
-            t.runner
-                .calls()
-                .iter()
-                .any(|c| c.iter().any(|a| a.contains("Add-WindowsCapability")))
+    }
+
+    fn element_not_found(t: &TestCtx) {
+        t.runner.answer(
+            "powershell",
+            &["-NoProfile", "-Command", CAPABILITY_ADD],
+            Output::fail(1, "Add-WindowsCapability : Element not found."),
         );
+    }
+
+    fn added_capability(t: &TestCtx) -> bool {
+        t.runner
+            .calls()
+            .iter()
+            .any(|c| c.iter().any(|a| a.contains("Add-WindowsCapability")))
+    }
+
+    #[test]
+    fn windows_installs_the_server_when_it_is_not_present() {
+        let mut t = windows();
+        no_sshd_service(&t);
+        not_present(&t);
+        enable(&mut t.ctx()).unwrap();
+        assert!(added_capability(&t));
+    }
+
+    #[test]
+    fn windows_uses_an_sshd_service_that_is_there_already() {
+        let mut t = windows();
+        not_present(&t);
+        t.runner.answer(
+            "sc",
+            &["qc", "sshd"],
+            Output::ok("        BINARY_PATH_NAME   : \"C:\\Program Files\\OpenSSH\\sshd.exe\"\r\n"),
+        );
+        enable(&mut t.ctx()).unwrap();
+        assert!(!added_capability(&t), "{:?}", t.runner.calls());
+        assert!(ran(&t, &["sc", "start", "sshd"]));
+        let out = t.output();
+        assert!(out.contains(r"C:\Program Files\OpenSSH\sshd.exe"), "{out}");
+    }
+
+    #[test]
+    fn windows_installs_win32_openssh_with_winget_when_the_feature_fails() {
+        let mut t = windows();
+        no_sshd_service(&t);
+        not_present(&t);
+        element_not_found(&t);
+        t.runner.with_path(&["winget"]);
+        t.runner.answer("winget", &["install"], Output::ok(""));
+        enable(&mut t.ctx()).unwrap();
+        assert!(ran(
+            &t,
+            &[
+                "winget",
+                "install",
+                "--id",
+                "Microsoft.OpenSSH.Preview",
+                "-e",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+            ]
+        ));
+        assert!(ran(&t, &["sc", "start", "sshd"]));
+        let out = t.output();
+        assert!(out.contains("Element not found"), "{out}");
+    }
+
+    #[test]
+    fn windows_without_winget_says_why_the_feature_failed() {
+        let mut t = windows();
+        no_sshd_service(&t);
+        not_present(&t);
+        element_not_found(&t);
+        let err = enable(&mut t.ctx()).unwrap_err().to_string();
+        assert!(err.contains("Element not found"), "{err}");
+        assert!(!ran(&t, &["winget"]));
+    }
+
+    #[test]
+    fn windows_says_when_winget_fails_too() {
+        let mut t = windows();
+        no_sshd_service(&t);
+        not_present(&t);
+        element_not_found(&t);
+        t.runner.with_path(&["winget"]);
+        t.runner.answer(
+            "winget",
+            &["install"],
+            Output::fail(1, "No package found matching input criteria."),
+        );
+        let err = enable(&mut t.ctx()).unwrap_err().to_string();
+        assert!(err.contains("Element not found"), "{err}");
+        assert!(err.contains("No package found"), "{err}");
     }
 }

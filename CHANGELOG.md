@@ -3,6 +3,17 @@
 Each release of `odd`. [docs/releasing.md](docs/releasing.md) gives the rules
 of the versions, the codenames and the labels.
 
+## Unreleased
+
+### Fixed
+
+- On Windows, `odd ssh --in` uses an `sshd` service that is there already,
+  such as Win32-OpenSSH from winget or its MSI, and does not add the OpenSSH
+  feature of Windows. It said only
+  `Add-WindowsCapability : Element not found.` on a Windows where the feature
+  was removed. When Windows cannot add the feature, `odd` installs
+  Win32-OpenSSH with winget, if winget is there.
+
 ## 2026.12.0 "Barometer" (2026-12-02)
 
 ### Fixed
