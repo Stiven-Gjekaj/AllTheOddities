@@ -39,7 +39,7 @@ pub const CODENAMES: [&str; 26] = [
 /// release commit changes it.
 macro_rules! codename {
     () => {
-        "Astrolabe"
+        "Barometer"
     };
 }
 
