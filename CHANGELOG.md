@@ -3,7 +3,7 @@
 Each release of `odd`. [docs/releasing.md](docs/releasing.md) gives the rules
 of the versions, the codenames and the labels.
 
-## Unreleased
+## 2026.12.0 "Barometer" (2026-12-02)
 
 ### Fixed
 
