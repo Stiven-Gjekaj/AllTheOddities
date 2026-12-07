@@ -10,7 +10,7 @@ _One command, `odd`. The same oddity on Windows, on macOS and on Linux._
 ![Windows](https://img.shields.io/badge/windows-fb923c?style=for-the-badge&logo=windows&logoColor=030712)
 ![macOS](https://img.shields.io/badge/macos-f472b6?style=for-the-badge&logo=apple&logoColor=030712)
 ![Linux](https://img.shields.io/badge/linux-e879f9?style=for-the-badge&logo=linux&logoColor=030712)
-[![MIT licence](https://img.shields.io/badge/mit_licence-c084fc?style=for-the-badge&logoColor=030712)](LICENSE)
+[![GPL-3.0 licence](https://img.shields.io/badge/gpl--3.0_licence-c084fc?style=for-the-badge&logoColor=030712)](LICENSE)
 
 <p align="center">
   <a href="#overview"><b>Overview</b></a> |
@@ -265,7 +265,7 @@ The exit codes:
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+GPL-3.0-or-later. Each copy and fork must keep this licence and publish its source. See [LICENSE](LICENSE).
 
 <div align="center">
 <sub>Read <code>odd &lt;oddity&gt; --dry-run</code> before you run an oddity that changes your system.</sub>
