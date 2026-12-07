@@ -29,7 +29,7 @@ cat <<MANIFEST
     "version": "${VERSION}",
     "description": "${DESCRIPTION}",
     "homepage": "https://github.com/Stiven-Gjekaj/AllTheOddities",
-    "license": "MIT",
+    "license": "GPL-3.0-or-later",
     "notes": "Scoop updates odd. Use scoop update alltheoddities, and not odd update. Some oddities need a shell that runs as Administrator.",
     "architecture": {
         "64bit": {

@@ -30,7 +30,7 @@ class Alltheoddities < Formula
   desc "${DESCRIPTION}"
   homepage "https://github.com/Stiven-Gjekaj/AllTheOddities"
   version "${VERSION}"
-  license "MIT"
+  license "GPL-3.0-or-later"
 
   on_macos do
     on_arm do
