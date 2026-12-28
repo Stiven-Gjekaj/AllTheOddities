@@ -19,6 +19,9 @@ run list --json
 run path list
 run path add "$(pwd)/smoke-dir" --dry-run --yes
 run ssh --out --dry-run --yes
+run break --list
+# This reads each place of the real host, and saves nothing.
+run changed start --dry-run --yes
 echo "== odd update --dry-run (no release yet is not a failure)"
 "$odd" update --dry-run || true
 echo PASS
