@@ -20,6 +20,10 @@ of the versions, the codenames and the labels.
   `Add-WindowsCapability : Element not found.` on a Windows where the feature
   was removed. When Windows cannot add the feature, `odd` installs
   Win32-OpenSSH with winget, if winget is there.
+- `odd ssh --in` works on a new SSH server that has no host keys yet, as on a
+  fresh Windows 11. `odd` makes the missing host keys before it checks the
+  config. When the keys-only step fails, the Tailscale part still runs, and
+  `odd` exits 1.
 - `--undo` of an oddity no longer fails when a file that `odd` made is gone
   already. It also says "delete" for such a file, and not "put back".
 

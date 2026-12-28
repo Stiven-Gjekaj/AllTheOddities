@@ -79,8 +79,10 @@ Windows in each language.
    directory. Otherwise it adds them in a block before the first `Match`
    line of `sshd_config`, because a line after `Match` applies only to that
    match.
-3. It checks the config with `sshd -t`. If the check fails, it puts back the
-   old config, and restarts nothing.
+3. It checks the config with `sshd -t`. A new server can have no host keys, so
+   `odd` then makes them with `ssh-keygen -A`, and checks again. If the check
+   fails, it puts back the old config, and restarts nothing. The Tailscale
+   part still runs, and `odd` exits 1.
 4. It restarts the server, and asks you to test a key login from a second
    window before you close the first one.
 
