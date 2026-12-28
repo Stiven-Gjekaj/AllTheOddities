@@ -26,7 +26,7 @@ _One command, `odd`. The same oddity on Windows, on macOS and on Linux._
 ---
 
 > [!NOTE]
-> **Version 2026.12.0 "Barometer": 20 oddities, and clear error messages when a command fails.**
+> **Version 2026.12.1 "Barometer": 22 oddities, with the new `odd break` and `odd changed`.**
 > Each one is **experimental**: it passes its tests on Windows, macOS and
 > Linux against a fake host, and waits for a run on real computers. Its flags
 > and its output can change. [docs/releasing.md](docs/releasing.md) gives the
