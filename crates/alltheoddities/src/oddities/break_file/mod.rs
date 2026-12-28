@@ -16,6 +16,7 @@ use crate::oddity::Oddity;
 use crate::state::{self, Undo};
 
 mod crc32;
+mod json;
 mod png;
 mod zip;
 
@@ -69,6 +70,24 @@ pub static FAULTS: &[Fault] = &[
         name: "short-data",
         summary: "The image data has too few rows. Each checksum is correct.",
         make: png::short_data,
+    },
+    Fault {
+        format: "json",
+        name: "trailing-comma",
+        summary: "A comma comes before the last }.",
+        make: json::trailing_comma,
+    },
+    Fault {
+        format: "json",
+        name: "no-close",
+        summary: "The last } is missing.",
+        make: json::no_close,
+    },
+    Fault {
+        format: "json",
+        name: "bad-utf8",
+        summary: "A string holds one byte that is not UTF-8.",
+        make: json::bad_utf8,
     },
 ];
 
@@ -236,6 +255,21 @@ mod tests {
             "png",
             "short-data",
             "aeefa17265a758472f05820e3685a3441a1eb516ba0a6563f7021bc0e21a3e7b",
+        ),
+        (
+            "json",
+            "trailing-comma",
+            "bf011508da35ed1275cc7f310e00c2985841872f65e43edaac82b7d814526e88",
+        ),
+        (
+            "json",
+            "no-close",
+            "133d8dc954ca08bb3121d33ff8b8c3f17cec858fcd7b9223b97365f0b045f1e6",
+        ),
+        (
+            "json",
+            "bad-utf8",
+            "3022ef3fa156ed606aa731f38e19f646fd48775e480b03eb92c99b753633716b",
         ),
     ];
 
