@@ -27,6 +27,29 @@ pub fn read(ctx: &Ctx<'_>, key: &str, name: &str) -> Result<Option<(String, Stri
     }))
 }
 
+/// Each value of a key: its name, its type and its data. Empty when the key
+/// does not exist.
+pub fn values(ctx: &Ctx<'_>, key: &str) -> Result<Vec<(String, String, String)>> {
+    let out = ctx.query("reg", &["query", key])?;
+    if !out.success() {
+        return Ok(Vec::new());
+    }
+    // A name can hold a space, so the type marks the end of the name.
+    Ok(out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.strip_prefix("    ")?.split_once("    REG_")?;
+            let (kind, data) = rest.split_once("    ").unwrap_or((rest, ""));
+            Some((
+                name.to_owned(),
+                format!("REG_{}", kind.trim()),
+                data.trim().to_owned(),
+            ))
+        })
+        .collect())
+}
+
 /// Sets a value.
 pub fn write(ctx: &mut Ctx<'_>, key: &str, name: &str, kind: &str, data: &str) -> Result<()> {
     let out = ctx.change(
@@ -159,5 +182,32 @@ mod tests {
             read(&t.ctx(), "HKCU\\X", "V").unwrap(),
             Some(("REG_SZ".into(), String::new()))
         );
+    }
+
+    #[test]
+    fn values_reads_names_with_spaces_and_no_subkeys() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer(
+            "reg",
+            &["query"],
+            Output::ok(
+                "\r\nHKEY_CURRENT_USER\\X\r\n    My App    REG_SZ    C:\\a b\\c.exe /q\r\n    Empty    REG_SZ    \r\n\r\nHKEY_CURRENT_USER\\X\\Sub\r\n",
+            ),
+        );
+        let got = values(&t.ctx(), "HKCU\\X").unwrap();
+        assert_eq!(
+            got,
+            [
+                ("My App".into(), "REG_SZ".into(), "C:\\a b\\c.exe /q".into()),
+                ("Empty".to_owned(), "REG_SZ".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn values_of_a_missing_key_are_none() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer("reg", &["query"], Output::fail(1, "ERROR"));
+        assert!(values(&t.ctx(), "HKCU\\X").unwrap().is_empty());
     }
 }
