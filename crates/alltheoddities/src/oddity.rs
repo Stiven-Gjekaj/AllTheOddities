@@ -81,6 +81,7 @@ pub static ODDITIES: &[&dyn Oddity] = &[
     &crate::oddities::cache_purge::CachePurge,
     &crate::oddities::apps::Apps,
     &crate::oddities::dualboot_clock::DualbootClock,
+    &crate::oddities::break_file::Break,
 ];
 
 /// Parses `argv` and runs the command. Each message goes to `ctx.out`.

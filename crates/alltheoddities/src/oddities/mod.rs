@@ -2,6 +2,7 @@
 
 pub mod apps;
 pub mod autostart;
+pub mod break_file;
 pub mod cache_purge;
 pub mod carry;
 pub mod devcert;
