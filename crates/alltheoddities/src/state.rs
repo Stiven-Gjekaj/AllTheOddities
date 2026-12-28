@@ -39,6 +39,9 @@ impl Undo {
             Undo::RemoveBlock { path, name, .. } => {
                 format!("remove the block {name} from {}", path.display())
             }
+            Undo::RestoreFile {
+                path, before: None, ..
+            } => format!("delete {}", path.display()),
             Undo::RestoreFile { path, .. } => format!("put back {}", path.display()),
             Undo::Run { program, args } => format!("run {program} {}", args.join(" ")),
             Undo::Call { action, arg } => format!("{action} {arg}"),
@@ -344,8 +347,9 @@ mod tests {
             after_sha256: sha256_hex(b"new"),
         };
         record(&mut t.ctx(), "x", step).unwrap();
-        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         assert!(!path.exists());
+        assert_eq!(report.undone, [format!("delete {}", path.display())]);
     }
 
     #[test]
