@@ -16,6 +16,7 @@ use crate::oddity::Oddity;
 use crate::state::{self, Undo};
 
 mod crc32;
+mod png;
 mod zip;
 
 const NAME: &str = "break";
@@ -50,6 +51,24 @@ pub static FAULTS: &[Fault] = &[
         name: "bad-offset",
         summary: "The central directory points to the wrong place for the file header.",
         make: zip::bad_offset,
+    },
+    Fault {
+        format: "png",
+        name: "bad-crc",
+        summary: "The CRC of the IDAT chunk is wrong.",
+        make: png::bad_crc,
+    },
+    Fault {
+        format: "png",
+        name: "no-iend",
+        summary: "The IEND chunk is missing.",
+        make: png::no_iend,
+    },
+    Fault {
+        format: "png",
+        name: "short-data",
+        summary: "The image data has too few rows. Each checksum is correct.",
+        make: png::short_data,
     },
 ];
 
@@ -202,6 +221,21 @@ mod tests {
             "zip",
             "bad-offset",
             "9f45c99f2ff62bae4f814eaf4f26e0f7dd3bac538c8871cb83fdd3f06a0ef56d",
+        ),
+        (
+            "png",
+            "bad-crc",
+            "7315efcc2a8ef77d68607505a5faac63c863d7c6244e421154f002764f6eee06",
+        ),
+        (
+            "png",
+            "no-iend",
+            "e2b47fccf813dcfb3cba6a308a1767e56e6d3b5084349f6f1c2d5066bd257560",
+        ),
+        (
+            "png",
+            "short-data",
+            "aeefa17265a758472f05820e3685a3441a1eb516ba0a6563f7021bc0e21a3e7b",
         ),
     ];
 
