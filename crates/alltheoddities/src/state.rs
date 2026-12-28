@@ -243,7 +243,13 @@ fn undo_one(
             before,
             after_sha256,
         } => {
-            let now = std::fs::read(path).context("the file is gone")?;
+            let now = match std::fs::read(path) {
+                // A file that odd made, and that is gone, needs no undo.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && before.is_none() => {
+                    return Ok(());
+                }
+                other => other.context("could not read the file")?,
+            };
             if sha256_hex(&now) != *after_sha256 {
                 anyhow::bail!("the file changed after odd wrote it, so odd keeps it");
             }
@@ -340,6 +346,33 @@ mod tests {
         record(&mut t.ctx(), "x", step).unwrap();
         undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn undo_of_a_new_file_that_is_gone_is_done() {
+        let mut t = TestCtx::new(Os::Linux);
+        let step = Undo::RestoreFile {
+            path: t.home().join("gone"),
+            before: None,
+            after_sha256: sha256_hex(b"new"),
+        };
+        record(&mut t.ctx(), "x", step).unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn undo_skips_an_old_file_that_is_gone() {
+        let mut t = TestCtx::new(Os::Linux);
+        let step = Undo::RestoreFile {
+            path: t.home().join("gone"),
+            before: Some("old".into()),
+            after_sha256: sha256_hex(b"new"),
+        };
+        record(&mut t.ctx(), "x", step).unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(report.skipped.len(), 1);
     }
 
     #[test]
