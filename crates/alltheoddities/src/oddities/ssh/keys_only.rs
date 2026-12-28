@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 
 use crate::ctx::Ctx;
 use crate::host::Os;
+use crate::run::Output;
 use crate::state::{self, Undo};
 
 use super::NAME;
@@ -12,6 +13,12 @@ use super::NAME;
 pub const SSHD_UNIX: &str = "/usr/sbin/sshd";
 /// The SSH server of Windows.
 pub const SSHD_WINDOWS: &str = r"C:\Windows\System32\OpenSSH\sshd.exe";
+
+/// The program that makes the host keys, on macOS and Linux.
+const KEYGEN_UNIX: &str = "ssh-keygen";
+/// The program that makes the host keys of Windows, next to its server. The
+/// `ssh-keygen` of PATH can be the one of Git, which writes to another folder.
+const KEYGEN_WINDOWS: &str = r"C:\Windows\System32\OpenSSH\ssh-keygen.exe";
 
 /// The two settings. `ChallengeResponseAuthentication` and not
 /// `KbdInteractiveAuthentication`: Windows 10 has OpenSSH 8.1, which does not
@@ -66,7 +73,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         } else {
             SSHD_UNIX
         };
-        let check = ctx.query(sshd, &["-t"]).and_then(|o| {
+        let check = check_syntax(ctx, sshd).and_then(|o| {
             if !o.success() {
                 return Ok(o);
             }
@@ -81,10 +88,9 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
                 .find(|l| l.starts_with("passwordauthentication "))
                 .filter(|l| l != "passwordauthentication no");
             Ok(match on {
-                Some(line) => crate::run::Output::fail(
-                    1,
-                    &format!("another file wins: sshd still says {line}"),
-                ),
+                Some(line) => {
+                    Output::fail(1, &format!("another file wins: sshd still says {line}"))
+                }
                 None => effective,
             })
         });
@@ -114,11 +120,30 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     Ok(())
 }
 
+/// Runs `sshd -t`. A new SSH server can have no host key yet, and then the
+/// check fails on a correct config. So `odd` makes the host keys that are
+/// missing, and checks one more time. `ssh-keygen -A` keeps a key that exists.
+fn check_syntax(ctx: &mut Ctx<'_>, sshd: &str) -> Result<Output> {
+    let first = ctx.query(sshd, &["-t"])?;
+    if first.success() || !first.reason().contains("no hostkeys available") {
+        return Ok(first);
+    }
+    let keygen = if ctx.host.os == Os::Windows {
+        KEYGEN_WINDOWS
+    } else {
+        KEYGEN_UNIX
+    };
+    let made = ctx.change(keygen, &["-A"])?;
+    if !made.success() {
+        bail!("could not make the host keys: {}", made.reason());
+    }
+    ctx.say("odd made the missing host keys of the SSH server.");
+    ctx.query(sshd, &["-t"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::Os;
-    use crate::run::Output;
     use crate::testing::TestCtx;
 
     const WITH_INCLUDE: &str = "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n";
@@ -252,6 +277,40 @@ mod tests {
             crate::state::steps(&t.ctx(), "ssh").unwrap().is_empty(),
             "nothing to undo"
         );
+    }
+
+    const NO_HOST_KEYS: &str = "sshd: no hostkeys available -- exiting.";
+
+    #[test]
+    fn missing_host_keys_are_made_before_a_second_check() {
+        for (os, text, sshd, keygen) in [
+            (Os::Windows, WINDOWS, SSHD_WINDOWS, KEYGEN_WINDOWS),
+            (Os::Linux, WITH_INCLUDE, SSHD_UNIX, KEYGEN_UNIX),
+        ] {
+            let mut t = host(os, text);
+            t.runner
+                .answer_once(sshd, &["-t"], Output::fail(1, NO_HOST_KEYS));
+            t.runner.answer(keygen, &["-A"], Output::ok(""));
+            apply(&mut t.ctx(), Ok(1)).unwrap();
+            let calls = t.runner.calls();
+            assert_eq!(
+                calls[..3],
+                [vec![sshd, "-t"], vec![keygen, "-A"], vec![sshd, "-t"]]
+            );
+            assert!(t.output().contains("accepts keys only"), "{}", t.output());
+        }
+    }
+
+    #[test]
+    fn a_failed_host_key_puts_back_the_config() {
+        let mut t = host(Os::Windows, WINDOWS);
+        t.runner
+            .answer(SSHD_WINDOWS, &["-t"], Output::fail(1, NO_HOST_KEYS));
+        t.runner
+            .answer(KEYGEN_WINDOWS, &["-A"], Output::fail(1, "no rights"));
+        let err = apply(&mut t.ctx(), Ok(1)).unwrap_err().to_string();
+        assert!(err.contains("no rights"), "{err}");
+        assert_eq!(config(&mut t), WINDOWS);
     }
 
     #[test]
