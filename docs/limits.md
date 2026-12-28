@@ -134,3 +134,26 @@ What each oddity cannot do on each host, and what the tests do not cover.
 - On Linux, systemd wants the full path of the program, such as
   `/usr/local/bin/sync`. A shell turns `~/bin/sync` into a full path before
   `odd` sees it.
+
+## odd break
+
+- A program can accept a file with a fault. `jq` 1.7 reads the `bad-utf8`
+  file, and puts another character in place of the bad byte.
+- `odd` makes its own small file. It does not put a fault in a file of yours.
+
+## odd changed
+
+- `odd` cannot tell which program made a change.
+- It covers application folders, startup items, services and PATH, and no
+  other file. An app in another folder, such as `%LOCALAPPDATA%\Slack`, does
+  not show.
+- `~` for a shell file says that the file changed. The change can have nothing
+  to do with PATH.
+- On Windows and in `/opt`, `odd` sees a new folder, and not an update of an
+  app in a folder that was there.
+- On macOS, it does not read the login items of System Settings. On Windows,
+  it does not read the scheduled tasks.
+- Run `start` and `show` with the same rights. An administrator can read more
+  files. `show` names a place that only one of the two runs could read.
+- The read of the services of Windows waits for a test on a real Windows
+  computer.

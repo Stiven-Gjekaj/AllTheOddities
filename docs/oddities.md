@@ -349,3 +349,46 @@ clock jumps by hours after each switch. One side is enough:
   `timedatectl set-local-rtc 1`.
 
 Undo puts back the setting before.
+
+## odd break
+
+`odd break <format> --fault <name> -o <file>` makes a small file with one
+exact fault, to test a program that reads files. `odd break --list` shows each
+fault, and `odd break <format> --list` shows the faults of one format.
+
+| Format | Fault | The one thing that is wrong |
+| :-- | :-- | :-- |
+| zip | `bad-crc` | The CRC-32 does not match the data. Both headers hold the same wrong value. |
+| zip | `no-end-record` | The end-of-central-directory record is missing. |
+| zip | `bad-offset` | The central directory points to the wrong place for the file header. |
+| png | `bad-crc` | The CRC of the `IDAT` chunk is wrong. |
+| png | `no-iend` | The `IEND` chunk is missing. |
+| png | `short-data` | The image data has too few rows. Each checksum is correct. |
+| json | `trailing-comma` | A comma comes before the last `}`. |
+| json | `no-close` | The last `}` is missing. |
+| json | `bad-utf8` | A string holds one byte that is not UTF-8. |
+
+The same format and fault give the same bytes, on each host. `odd` never
+overwrites a file, and does not make a missing folder. Undo deletes the files
+that `odd break` made, and keeps a file that changed since.
+
+## odd changed
+
+`odd changed start` saves a snapshot. Run the installer. Then
+`odd changed show` prints what is new (`+`), gone (`-`) and changed (`~`).
+Another program can also cause a change in that time, such as an update, and
+`odd` cannot tell which program made a change.
+
+| Part | macOS | Linux | Windows |
+| :-- | :-- | :-- | :-- |
+| Applications | `/Applications`, `~/Applications` | The `.desktop` files of the system, the user, Flatpak and Snap, and the folders of `/opt` | The folders of `Program Files`, `Program Files (x86)` and `%LOCALAPPDATA%\Programs` |
+| Startup items | The launch agents of the system and the user | The autostart files and the user units of systemd | The `Run` and `RunOnce` keys, and the two Startup folders |
+| Services | `/Library/LaunchDaemons` | The service units of systemd, with their state | The services of the registry, with their start type |
+| PATH | `/etc/paths`, `/etc/paths.d` and the shell files | `/etc/environment`, `/etc/profile.d` and the shell files | The `Path` of the user and of the system |
+
+The snapshot is `changed-snapshot.json` in the state directory of `odd`. It
+holds names, states and checksums, and no text of a file. The entries of PATH
+are names. `start` asks before it replaces a snapshot. `show` keeps it.
+
+Undo deletes the snapshot, and only the snapshot. It never removes what the
+installer added.

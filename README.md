@@ -151,6 +151,8 @@ check.
 | `odd cache-purge` | Lists the caches of developer tools with their size, and deletes the ones you select | all | experimental |
 | `odd apps` | Installs the apps of one list with the package manager of the host | all | experimental |
 | `odd dualboot-clock` | Stops the clock from jumping between Windows and Linux | Windows, Linux | experimental |
+| `odd break` | Makes a ZIP, PNG or JSON file with one exact, named fault | all | experimental |
+| `odd changed` | Shows what an installer changed: applications, startup items, services and PATH | all | experimental |
 
 `odd list` shows each oddity of your build. `odd <oddity> --help` gives its
 options. [docs/oddities.md](docs/oddities.md) says what each one changes on
@@ -220,6 +222,9 @@ odd autostart add sync -- ~/bin/sync --quiet
 odd cache-purge                 # asks for each cache, with its size
 odd apps init && odd apps install
 odd dualboot-clock              # on the Windows side of a dual boot
+odd break zip --fault bad-crc -o test.zip
+odd changed start               # then run the installer
+odd changed show                # what is new, gone and changed
 ```
 
 Each one takes `--dry-run` and `--undo`.
@@ -258,6 +263,7 @@ The exit codes:
 | [docs/limits.md](docs/limits.md) | What each oddity cannot do on each host |
 | [docs/releasing.md](docs/releasing.md) | The versions, the codenames, the labels, and how to cut a release |
 | [CHANGELOG.md](CHANGELOG.md) | Each release |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to add a fault or an oddity, with a complete example of each |
 | [AGENTS.md](AGENTS.md) | The rules for anybody who changes this repository, human or agent |
 | [docs/superpowers/specs](docs/superpowers/specs) | The design of `odd` |
 
