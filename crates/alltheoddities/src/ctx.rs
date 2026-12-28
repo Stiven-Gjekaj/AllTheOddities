@@ -99,6 +99,21 @@ impl Ctx<'_> {
         std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
     }
 
+    /// Writes a new file. A file or a link that exists stays, and gives an
+    /// error. It makes no directory. In dry-run it prints the path.
+    pub fn create_file(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if self.dry_run {
+            self.say(&format!("would write: {}", path.display()));
+            return Ok(());
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(bytes))
+            .with_context(|| format!("could not write {}", path.display()))
+    }
+
     /// Copies the bytes of a file, and makes the folders of `to`. In dry-run
     /// it prints the two paths.
     pub fn copy_file(&mut self, from: &Path, to: &Path) -> Result<()> {
@@ -198,6 +213,15 @@ mod tests {
             .answer("systemctl", &["start"], crate::run::Output::ok(""));
         t.ctx().change("systemctl", &["start", "ssh"]).unwrap();
         assert_eq!(t.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn create_file_refuses_a_file_that_exists() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = t.dir.path().join("a.bin");
+        t.ctx().create_file(&path, &[0, 255]).unwrap();
+        assert!(t.ctx().create_file(&path, &[1]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0, 255]);
     }
 
     #[test]
