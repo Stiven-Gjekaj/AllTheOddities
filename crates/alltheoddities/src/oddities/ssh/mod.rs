@@ -169,7 +169,12 @@ impl Oddity for Ssh {
                 }
             };
             if !m.get_flag("keep-passwords") {
-                keys_only::apply(ctx, count)?;
+                // Passwords stay on after a failure, and the server works. So
+                // the Tailscale part still runs, and the exit code is 1.
+                if let Err(e) = keys_only::apply(ctx, count) {
+                    ctx.say(&format!("odd {NAME}: {e:#}"));
+                    exit = Exit::Failed;
+                }
             }
         }
         if parts.tailscale {
@@ -253,6 +258,25 @@ mod tests {
         let second = crate::state::steps(&t.ctx(), "ssh").unwrap();
         assert_eq!(first, second);
         assert!(!first.is_empty());
+    }
+
+    /// Runs `--in --tailscale` on a host where the check of the config fails.
+    /// The answer "n" keeps Tailscale away from the install.
+    #[test]
+    fn a_failed_keys_only_step_does_not_stop_tailscale() {
+        let mut t = linux_server_on();
+        let sshd = crate::oddities::ssh::keys_only::SSHD_UNIX;
+        t.runner
+            .answer(sshd, &["-t"], Output::fail(255, "Bad configuration option"));
+        let config = t.sys("/etc/ssh/sshd_config");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "Port 22\n").unwrap();
+        t.ask.push("n");
+        let exit = odd(&mut t, &["--in", "--github-user", "you", "--tailscale"]);
+        let out = t.output();
+        assert!(out.contains("Bad configuration option"), "{out}");
+        assert!(out.contains("odd skips Tailscale."), "{out}");
+        assert_eq!(exit, Exit::Failed, "the failed step still shows");
     }
 
     #[test]
