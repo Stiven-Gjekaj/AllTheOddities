@@ -5,6 +5,13 @@ of the versions, the codenames and the labels.
 
 ## Unreleased
 
+### New
+
+- `odd break` (experimental): a ZIP, PNG or JSON file with one exact, named
+  fault.
+- `odd changed` (experimental): what an installer changed in the application
+  folders, the startup items, the services and PATH.
+
 ### Fixed
 
 - On Windows, `odd ssh --in` uses an `sshd` service that is there already,
@@ -13,6 +20,8 @@ of the versions, the codenames and the labels.
   `Add-WindowsCapability : Element not found.` on a Windows where the feature
   was removed. When Windows cannot add the feature, `odd` installs
   Win32-OpenSSH with winget, if winget is there.
+- `--undo` of an oddity no longer fails when a file that `odd` made is gone
+  already. It also says "delete" for such a file, and not "put back".
 
 ## 2026.12.0 "Barometer" (2026-12-02)
 
