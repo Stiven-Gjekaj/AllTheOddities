@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod break_file;
 pub mod cache_purge;
 pub mod carry;
+pub mod changed;
 pub mod devcert;
 pub mod dns;
 pub mod dualboot_clock;
