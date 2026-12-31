@@ -75,6 +75,18 @@ pub fn undo_step(key: &str, name: &str, before: Option<(String, String)>) -> Und
     }
 }
 
+/// True when a delete of [`undo_step`] failed because the value is gone. The
+/// key must answer, so another error of `reg` does not look like that.
+pub fn is_gone(ctx: &Ctx<'_>, program: &str, args: &[&str]) -> bool {
+    let answers = |args: &[&str]| ctx.query("reg", args).is_ok_and(|o| o.success());
+    match (program, args) {
+        ("reg", ["delete", key, "/v", name, ..]) => {
+            !answers(&["query", key, "/v", name]) && answers(&["query", key])
+        }
+        _ => false,
+    }
+}
+
 /// Tells open programs, such as Explorer, that the environment changed. A
 /// test sends no message, because the message reaches each real window.
 #[cfg(all(windows, not(test)))]
@@ -210,5 +222,27 @@ mod tests {
         let mut t = TestCtx::new(Os::Windows);
         t.runner.answer("reg", &["query"], Output::fail(1, "ERROR"));
         assert!(values(&t.ctx(), "HKCU\\X").unwrap().is_empty());
+    }
+
+    fn undo_a_new_value(value: Output, key: Output) -> usize {
+        let mut t = TestCtx::new(Os::Windows);
+        let step = undo_step("HKCU\\X", "V", None);
+        crate::state::record(&mut t.ctx(), "x", step).unwrap();
+        t.runner
+            .answer("reg", &["delete"], Output::fail(1, "ERROR"));
+        t.runner.answer("reg", &["query", "HKCU\\X"], key);
+        t.runner
+            .answer("reg", &["query", "HKCU\\X", "/v", "V"], value);
+        let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
+        let report = crate::state::undo(&mut t.ctx(), "x", &mut call).unwrap();
+        report.skipped.len()
+    }
+
+    #[test]
+    fn undo_of_a_new_value_that_is_gone_is_done() {
+        let (yes, no) = (Output::ok(""), Output::fail(1, "ERROR"));
+        assert_eq!(undo_a_new_value(no.clone(), yes.clone()), 0);
+        assert_eq!(undo_a_new_value(yes.clone(), yes), 1, "it is there");
+        assert_eq!(undo_a_new_value(no.clone(), no), 1, "odd cannot tell");
     }
 }

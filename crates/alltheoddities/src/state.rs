@@ -383,7 +383,7 @@ fn undo_one(
         Undo::Run { program, args } => {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = ctx.change(program, &args)?;
-            if !out.success() {
+            if !out.success() && !crate::winreg::is_gone(ctx, program, &args) {
                 bail!("it failed: {}", out.reason());
             }
             Ok(())
