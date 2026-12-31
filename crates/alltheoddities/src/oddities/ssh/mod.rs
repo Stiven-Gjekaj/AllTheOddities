@@ -56,6 +56,44 @@ impl Parts {
     }
 }
 
+/// Prints how to run the parts again with the options of the person. The out
+/// part refuses sudo, so on macOS and Linux it has a line of its own.
+fn say_again(m: &ArgMatches, parts: Parts, ctx: &mut Ctx<'_>) {
+    let line = |parts: &[(bool, &str, &[&str])]| {
+        let mut args = vec![NAME.to_owned()];
+        for (_, part, _) in parts.iter().filter(|p| p.0) {
+            args.push(format!("--{part}"));
+        }
+        for name in parts.iter().filter(|p| p.0).flat_map(|p| p.2) {
+            match *name {
+                "comment" | "key" | "github-user" => {
+                    if let Some(value) = m.get_one::<String>(name) {
+                        args.extend([format!("--{name}"), value.clone()]);
+                    }
+                }
+                _ if m.get_flag(name) => args.push(format!("--{name}")),
+                _ => {}
+            }
+        }
+        if m.get_flag("yes") {
+            args.push("--yes".into());
+        }
+        args
+    };
+    let out: (bool, &str, &[&str]) = (parts.out, "out", &["no-passphrase", "comment", "key"]);
+    let inbound: (bool, &str, &[&str]) = (parts.inbound, "in", &["keep-passwords", "github-user"]);
+    let tailscale: (bool, &str, &[&str]) = (parts.tailscale, "tailscale", &["tailscale-ssh"]);
+    if ctx.host.os == Os::Windows {
+        ctx.say_run_again(&line(&[out, inbound, tailscale]));
+        return;
+    }
+    ctx.say_run_again(&line(&[inbound, tailscale]));
+    if parts.out {
+        let again = ctx.command_line(&line(&[out]));
+        ctx.say(&format!("Then run without sudo: {again}"));
+    }
+}
+
 /// The path of the key: `--key`, or `~/.ssh/id_ed25519`.
 pub fn key_path(m: &ArgMatches, ctx: &Ctx<'_>) -> PathBuf {
     m.get_one::<String>("key")
@@ -108,9 +146,6 @@ impl Oddity for Ssh {
             "The GitHub user whose public keys may log in",
         ))
     }
-    fn needs_admin(&self, m: &ArgMatches, _ctx: &Ctx<'_>) -> bool {
-        m.get_flag("in") || m.get_flag("tailscale")
-    }
     fn keep_step(&self, step: &Undo, skipped: &[Undo]) -> Option<String> {
         let changes = |step: &Undo, name: &str| matches!(step, Undo::RestoreFile { path, .. } if path.to_string_lossy().contains(name));
         (changes(step, "authorized_keys") && skipped.iter().any(|s| changes(s, "sshd_config")))
@@ -134,26 +169,12 @@ impl Oddity for Ssh {
                 ),
             },
         };
+        // The check is here and not in needs_admin: the answers of the person
+        // can add a part, and the line to run again depends on the parts.
         ctx.system_change = parts.inbound || parts.tailscale;
         if ctx.system_change && !ctx.is_admin && !ctx.dry_run {
             ctx.say("This part of odd ssh needs an administrator. It changed nothing.");
-            let mut again = vec!["odd ssh"];
-            if parts.out {
-                again.push("--out");
-            }
-            if parts.inbound {
-                again.push("--in");
-            }
-            if parts.tailscale {
-                again.push("--tailscale");
-            }
-            let again = again.join(" ");
-            match ctx.host.os {
-                Os::Windows => ctx.say(&format!(
-                    "Run again in a PowerShell that runs as administrator: {again}"
-                )),
-                _ => ctx.say(&format!("Run again with: sudo {again}")),
-            }
+            say_again(m, parts, ctx);
             return Ok(Exit::NeedsAdmin);
         }
         let mut exit = Exit::Done;
@@ -319,5 +340,42 @@ mod tests {
         std::fs::write(&drop_in, "odd").unwrap();
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!keys.exists() && !drop_in.exists());
+    }
+
+    #[test]
+    fn the_line_to_run_again_keeps_the_options() {
+        let mut t = linux_server_on();
+        t.is_admin = false;
+        for answer in ["y", "y", "n"] {
+            t.ask.push(answer);
+        }
+        let options = ["--keep-passwords", "--github-user", "you", "--key", "/k"];
+        assert_eq!(odd(&mut t, &options), Exit::NeedsAdmin);
+        let out = t.output();
+        let system = "Run again with: sudo odd ssh --in --keep-passwords --github-user you\n";
+        assert!(out.contains(system), "{out}");
+        assert!(out.contains("odd ssh --out --key /k\n"), "{out}");
+    }
+
+    #[test]
+    fn the_line_with_sudo_never_has_the_out_part() {
+        let mut t = linux_server_on();
+        t.is_admin = false;
+        let args = ["--out", "--in", "--tailscale", "--tailscale-ssh", "--yes"];
+        assert_eq!(odd(&mut t, &args), Exit::NeedsAdmin);
+        let out = t.output();
+        let system = "sudo odd ssh --in --tailscale --tailscale-ssh --yes\n";
+        assert!(out.contains(system), "{out}");
+        assert!(out.contains(": odd ssh --out --yes\n"), "{out}");
+        assert!(t.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn on_windows_one_line_has_each_part() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.is_admin = false;
+        odd(&mut t, &["--out", "--in", "--comment", "a b"]);
+        let line = "as administrator: odd ssh --out --in --comment 'a b'\n";
+        assert!(t.output().contains(line), "{}", t.output());
     }
 }
