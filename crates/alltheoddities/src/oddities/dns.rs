@@ -19,12 +19,46 @@ const PRESETS: &[(&str, &[&str])] = &[
     ("quad9", &["9.9.9.9", "149.112.112.112"]),
 ];
 
-/// The index of the interface of the default route, and its static name
-/// servers from the registry. An empty list means the servers of DHCP.
-const WINDOWS_READ: &str = "$r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; \
-$g = (Get-NetAdapter -InterfaceIndex $r.InterfaceIndex).InterfaceGuid; \
-$ns = (Get-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$g\").NameServer; \
-\"$($r.InterfaceIndex)|$ns\"";
+/// The index and the GUID of the interface of the default route. Windows adds
+/// the metric of the interface to the metric of the route, and takes the
+/// lowest sum.
+const WINDOWS_ROUTE: &str = "$r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; \
+$g = (Get-NetAdapter -IncludeHidden -InterfaceIndex $r.InterfaceIndex).InterfaceGuid; \
+\"$($r.InterfaceIndex)|$g\"";
+
+/// Prints the static name servers of an interface from the registry, for IPv4
+/// and then for IPv6. An empty list means the servers of DHCP.
+fn windows_read(guid: &str) -> String {
+    let read = |family: &str| {
+        format!(
+            "(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{family}\\Parameters\\Interfaces\\{guid}' -ErrorAction SilentlyContinue).NameServer"
+        )
+    };
+    format!("\"$({}),$({})\"", read("Tcpip"), read("Tcpip6"))
+}
+
+/// Puts back the servers of an interface. Its index can change at a restart,
+/// so this finds the interface by its GUID. A reset clears both families, and
+/// a set changes only the families of its addresses, so it does both.
+fn windows_undo(guid: &str, servers: &[String]) -> String {
+    let mut command = format!(
+        "$ErrorActionPreference = 'Stop'; \
+$i = (Get-NetAdapter -IncludeHidden | Where-Object InterfaceGuid -eq '{guid}').InterfaceIndex; \
+Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses"
+    );
+    if !servers.is_empty() {
+        command.push_str(&format!(
+            "; Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses ({})",
+            quoted(servers)
+        ));
+    }
+    command
+}
+
+fn quoted(list: &[String]) -> String {
+    let quoted: Vec<String> = list.iter().map(|ip| format!("'{ip}'")).collect();
+    quoted.join(",")
+}
 
 /// `odd dns`.
 pub struct Dns;
@@ -254,23 +288,33 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             })
         }
         Os::Windows => {
-            let out = ctx.query("powershell", &["-NoProfile", "-Command", WINDOWS_READ])?;
+            let out = ctx.query("powershell", &["-NoProfile", "-Command", WINDOWS_ROUTE])?;
             let line = out.stdout.lines().next().unwrap_or("").trim().to_owned();
-            let Some((index, ns)) = line.split_once('|') else {
+            let Some((index, guid)) = line.split_once('|') else {
                 bail!("odd cannot find the network in use: {}", out.reason());
             };
             // With no default route, the answer is only the separator.
             if index.parse::<u32>().is_err() {
                 bail!("this computer has no default route, so odd cannot find the network in use");
             }
-            let servers: Vec<String> = ns
+            let is_guid = |c: char| c.is_ascii_hexdigit() || "{-}".contains(c);
+            if guid.is_empty() || !guid.chars().all(is_guid) {
+                bail!("odd cannot find the adapter of the interface {index}");
+            }
+            let query = cmd(
+                "powershell",
+                &["-NoProfile", "-Command", &windows_read(guid)],
+            );
+            let servers: Vec<String> = run(ctx, &query)?
                 .split([',', ' '])
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
+            let undo = windows_undo(guid, &servers);
             Ok(Network {
-                query: cmd("powershell", &["-NoProfile", "-Command", WINDOWS_READ]),
-                undo: set_line(ctx.host.os, index, &servers),
+                query,
+                undo: cmd("powershell", &["-NoProfile", "-Command", &undo]),
                 id: index.to_owned(),
                 label: format!("The interface {index}"),
                 servers,
@@ -354,8 +398,7 @@ fn set_line(os: Os, id: &str, list: &[String]) -> Line {
             let tail = if list.is_empty() {
                 "-ResetServerAddresses".to_owned()
             } else {
-                let quoted: Vec<String> = list.iter().map(|ip| format!("'{ip}'")).collect();
-                format!("-ServerAddresses ({})", quoted.join(","))
+                format!("-ServerAddresses ({})", quoted(list))
             };
             let command = format!("Set-DnsClientServerAddress -InterfaceIndex {id} {tail}");
             cmd("powershell", &["-NoProfile", "-Command", &command])
@@ -766,10 +809,24 @@ mod tests {
         assert_eq!(odd(&mut t, &["set", "2606:4700:4700::1111"]), Exit::Usage);
     }
 
+    const GUID: &str = "{0A1B2C3D-0000-4000-8000-00AA00BB00CC}";
+
+    /// A Windows whose default interface has these static servers.
+    fn windows(servers: &str) -> TestCtx {
+        let t = TestCtx::new(Os::Windows);
+        t.runner.answer("powershell", &[], Output::ok(""));
+        let route = ["-NoProfile", "-Command", WINDOWS_ROUTE];
+        let answer = Output::ok(&format!("12|{GUID}\r\n"));
+        t.runner.answer("powershell", &route, answer);
+        let read = windows_read(GUID);
+        let read = ["-NoProfile", "-Command", &read];
+        t.runner.answer("powershell", &read, Output::ok(servers));
+        t
+    }
+
     #[test]
     fn windows_sets_the_default_interface() {
-        let mut t = TestCtx::new(Os::Windows);
-        t.runner.answer("powershell", &[], Output::ok("12|\r\n"));
+        let mut t = windows(",\r\n");
         assert_eq!(odd(&mut t, &["set", "cloudflare"]), Exit::Done);
         let set = t
             .runner
@@ -783,10 +840,27 @@ mod tests {
         );
         odd(&mut t, &["--undo"]);
         let last = t.runner.calls().pop().unwrap();
-        assert_eq!(
-            last[3],
-            "Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"
+        assert!(last[3].ends_with("-ResetServerAddresses"), "{last:?}");
+    }
+
+    #[test]
+    fn windows_undo_finds_the_adapter_and_keeps_both_families() {
+        let mut t = windows("10.0.0.1 10.0.0.2,fd00::1\r\n");
+        odd(&mut t, &["show"]);
+        assert!(
+            t.output().contains("10.0.0.1 10.0.0.2 fd00::1"),
+            "{}",
+            t.output()
         );
+        odd(&mut t, &["set", "quad9"]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let last = t.runner.calls().pop().unwrap();
+        assert!(last[3].contains(GUID), "{last:?}");
+        assert!(
+            last[3].ends_with("-ServerAddresses ('10.0.0.1','10.0.0.2','fd00::1')"),
+            "{last:?}"
+        );
+        assert!(!last[3].contains("-InterfaceIndex 12"), "{last:?}");
     }
 
     #[test]
