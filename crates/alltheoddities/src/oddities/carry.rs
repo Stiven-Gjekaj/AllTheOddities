@@ -450,6 +450,9 @@ fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path, came: Option<SystemTime
     if came.is_some() && modified(to) > came {
         bail!("it changed after the files came. Send them again to replace it");
     }
+    if before.as_ref().is_some_and(|old| is_key(to, old)) {
+        bail!("a private key is there already. Move that one first to use the one that came");
+    }
     let step = Undo::RestoreFile {
         path: to.to_owned(),
         before,
@@ -467,6 +470,14 @@ fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path, came: Option<SystemTime
     } else {
         ctx.write_file(to, &text)
     }
+}
+
+/// True for a file with a private key. No record can hold its text.
+fn is_key(path: &Path, text: &str) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    text.contains("PRIVATE KEY")
+        || text.starts_with("PuTTY-User-Key-File")
+        || (name.starts_with("id_") && !name.ends_with(".pub"))
 }
 
 /// True when other users cannot read the file. Windows has no such mode, and
@@ -933,5 +944,21 @@ mod tests {
         t.runner.effect("tar", move |_| put(&half, b"half"));
         assert_eq!(odd(&mut t, &["send", "laptop"]), Exit::Failed);
         assert!(!tar.exists());
+    }
+
+    #[test]
+    fn a_private_key_that_is_there_stays_and_is_not_in_the_record() {
+        let mut t = host();
+        let named = t.home().join("server.pem");
+        put(&named, b"-----BEGIN PRIVATE KEY-----\nold\n");
+        came(&t, TAR, "server.pem=new\n.ssh/id_ed25519=new\n.zshrc=new");
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
+        assert!(text(named).contains("old"));
+        assert_eq!(text(t.home().join(".ssh/id_ed25519")), ".ssh/id_ed25519");
+        assert_eq!(text(t.home().join(".zshrc")), "new\n");
+        let record = text(t.state_dir().join("carry.json"));
+        assert!(!record.contains("PRIVATE") && !record.contains("id_ed25519"));
+        let new = t.state_dir().join("carry/not-copied/.ssh/id_ed25519");
+        assert_eq!(text(new), "new\n");
     }
 }
