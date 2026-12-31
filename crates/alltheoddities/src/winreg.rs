@@ -75,8 +75,9 @@ pub fn undo_step(key: &str, name: &str, before: Option<(String, String)>) -> Und
     }
 }
 
-/// Tells open programs, such as Explorer, that the environment changed.
-#[cfg(windows)]
+/// Tells open programs, such as Explorer, that the environment changed. A
+/// test sends no message, because the message reaches each real window.
+#[cfg(all(windows, not(test)))]
 #[allow(unsafe_code)]
 pub fn broadcast_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -100,7 +101,7 @@ pub fn broadcast_change() {
 }
 
 /// Tells open programs that the environment changed. Only Windows has this.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub fn broadcast_change() {}
 
 #[cfg(test)]
