@@ -210,6 +210,39 @@ fn archives(dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+fn downloads(ctx: &Ctx<'_>) -> PathBuf {
+    ctx.home.join("Downloads")
+}
+
+/// Moves the archives from Downloads to the staging folder. The apps of
+/// Tailscale for macOS and Windows put each file there. True when an archive
+/// is in the staging folder.
+fn from_downloads(ctx: &mut Ctx<'_>, cli: &str, staging: &Path) -> Result<bool> {
+    // A tailscaled with no app has an inbox, as on Linux. The app has none, and
+    // then this command gives nothing or an error.
+    let dir = staging.to_string_lossy().into_owned();
+    let _ = ctx.change(cli, &["file", "get", "--conflict=rename", &dir])?;
+    if !archives(staging).is_empty() {
+        return Ok(true);
+    }
+    let found = archives(&downloads(ctx));
+    for tar in &found {
+        // A browser can put a file there too. So the default is no.
+        let ask = format!(
+            "{} is in Downloads. Did you send it from your other computer?",
+            tar.file_name().unwrap_or_default().to_string_lossy()
+        );
+        if !ctx.dry_run && !ctx.ask.yes_no(&ask, false) {
+            bail!("odd does not unpack {}", tar.display());
+        }
+    }
+    for tar in &found {
+        ctx.copy_file(tar, &staging.join(tar.file_name().unwrap_or_default()))?;
+        ctx.remove_file(tar)?;
+    }
+    Ok(!found.is_empty())
+}
+
 /// The files in the staging folder that are not from odd. Taildrop gives each
 /// file that waits, and cannot select one.
 fn others(dir: &Path) -> Vec<PathBuf> {
@@ -305,7 +338,19 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     let staging_s = staging.to_string_lossy().into_owned();
     // The files that the person saw in the list wait here. So take a newer
     // archive if there is one, and do not wait for it.
-    if apply && (files_dir.exists() || !archives(&staging).is_empty()) {
+    let here = files_dir.exists() || !archives(&staging).is_empty();
+    if ctx.host.os != Os::Linux {
+        let came = from_downloads(ctx, &cli, &staging)?;
+        if came && ctx.dry_run {
+            return Ok(Exit::Done);
+        }
+        if !came && !(apply && here) {
+            bail!(
+                "there is no odd-carry.tar in {}. Run odd carry send on the other computer. When the file is there, run odd carry receive again",
+                downloads(ctx).display()
+            );
+        }
+    } else if apply && here {
         let get = ["file", "get", "--conflict=rename", &staging_s];
         let out = ctx.change(&cli, &get)?;
         if !out.success() {
@@ -800,5 +845,31 @@ mod tests {
         assert!(photo.exists());
         let out = t.output();
         assert!(out.contains(&*photo.to_string_lossy()), "{out}");
+    }
+
+    #[test]
+    fn macos_and_windows_take_the_archive_from_downloads() {
+        for os in [Os::MacOs, Os::Windows] {
+            let mut t = host();
+            t.os = os;
+            assert_eq!(odd(&mut t, &["receive"]), Exit::Failed);
+            assert!(t.output().contains("Downloads"), "{}", t.output());
+
+            let tar = t.home().join("Downloads/odd-carry.tar");
+            put(&tar, b".zshrc=new");
+            assert_eq!(odd(&mut t, &["receive", "--dry-run"]), Exit::Done);
+            t.ask.push("n");
+            assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
+            assert!(tar.exists());
+            assert_eq!(text(t.home().join(".zshrc")), ".zshrc");
+
+            t.ask.push("y");
+            assert_eq!(odd(&mut t, &["receive"]), Exit::Done);
+            assert!(!tar.exists());
+            assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+            assert_eq!(text(t.home().join(".zshrc")), "new\n");
+            // It never waits, because no file comes to the inbox.
+            assert!(!t.runner.calls().concat().contains(&"--wait".into()));
+        }
     }
 }
