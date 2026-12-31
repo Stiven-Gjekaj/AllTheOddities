@@ -41,8 +41,14 @@ impl Oddity for Font {
             return Ok(Exit::Usage);
         };
         let work = ctx.state_dir.join("font-work");
+        // A run that stopped before its end leaves its fonts there.
+        if !ctx.dry_run && work.exists() {
+            ctx.remove_dir(&work)?;
+        }
         let result = install(ctx, &arg, &work);
-        let _ = std::fs::remove_dir_all(&work);
+        if !ctx.dry_run {
+            let _ = std::fs::remove_dir_all(&work);
+        }
         result.map(|()| Exit::Done)
     }
 }
@@ -194,14 +200,17 @@ mod tests {
         dispatch(argv, &mut t.ctx(), &[&Font])
     }
 
-    /// The fonts that a fake `tar` "unpacks": the test puts them where odd
-    /// unpacks, before the run.
-    fn unpacked(t: &TestCtx) {
-        let dir = t.state_dir().join("font-work").join("unpacked").join("sub");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("Mono-Regular.ttf"), "ttf").unwrap();
-        std::fs::write(dir.join("Mono-Bold.otf"), "otf").unwrap();
-        std::fs::write(dir.join("README.md"), "no").unwrap();
+    /// Makes a fake `tar` or `unzip` unpack two fonts. The folder is the last
+    /// argument of each.
+    fn unpacks(t: &TestCtx, program: &str) {
+        t.runner.answer(program, &[], Output::ok(""));
+        t.runner.effect(program, |args| {
+            let dir = Path::new(args.last().unwrap()).join("sub");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Mono-Regular.ttf"), "ttf").unwrap();
+            std::fs::write(dir.join("Mono-Bold.otf"), "otf").unwrap();
+            std::fs::write(dir.join("README.md"), "no").unwrap();
+        });
     }
 
     fn nerd(t: &TestCtx, file: &str) {
@@ -209,7 +218,7 @@ mod tests {
             &format!("https://github.com/ryanoasis/nerd-fonts/releases/latest/download/{file}"),
             b"archive".to_vec(),
         );
-        t.runner.answer("tar", &[], Output::ok(""));
+        unpacks(t, "tar");
         t.runner.answer("fc-cache", &[], Output::ok(""));
         t.runner.with_path(&["fc-cache"]);
     }
@@ -218,7 +227,6 @@ mod tests {
     fn a_name_downloads_the_nerd_font() {
         let mut t = TestCtx::new(Os::MacOs);
         nerd(&t, "JetBrainsMono.zip");
-        unpacked(&t);
         assert_eq!(odd(&mut t, &["JetBrainsMono"]), Exit::Done);
         let tar = t
             .runner
@@ -238,7 +246,6 @@ mod tests {
     fn linux_uses_tar_xz_and_fc_cache() {
         let mut t = TestCtx::new(Os::Linux);
         nerd(&t, "Hack.tar.xz");
-        unpacked(&t);
         assert_eq!(odd(&mut t, &["Hack"]), Exit::Done);
         assert!(t.home().join(".local/share/fonts/Mono-Bold.otf").exists());
         assert!(t.runner.calls().iter().any(|c| c[0] == "fc-cache"));
@@ -300,5 +307,17 @@ mod tests {
         odd(&mut t, &[&file.to_string_lossy()]);
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!t.home().join("Library/Fonts/A.ttf").exists());
+    }
+
+    #[test]
+    fn the_fonts_of_a_run_that_stopped_are_not_installed() {
+        let mut t = TestCtx::new(Os::MacOs);
+        unpacks(&t, "tar");
+        let old = t.state_dir().join("font-work/unpacked");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Other.ttf"), "other").unwrap();
+        assert_eq!(odd(&mut t, &["/x/mine.zip"]), Exit::Done);
+        assert!(t.home().join("Library/Fonts/Mono-Regular.ttf").exists());
+        assert!(!t.home().join("Library/Fonts/Other.ttf").exists());
     }
 }
