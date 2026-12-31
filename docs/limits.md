@@ -42,6 +42,19 @@ What each oddity cannot do on each host, and what the tests do not cover.
 - **Keys only:** `odd` writes `ChallengeResponseAuthentication no` and not
   `KbdInteractiveAuthentication no`. Windows 10 has OpenSSH 8.1, which does
   not know the new name. Each later OpenSSH takes the old name.
+- **Keys only, for other people:** `odd` asks the server about the account
+  that ran `sudo`, from this computer. A `Match` block for another person or
+  another address can still let a password in, or refuse a key. On Windows,
+  the check does not read the `Match` blocks for a person.
+- **Keys with letters that are not UTF-8:** `odd` does not change such an
+  `authorized_keys`. Save the file as UTF-8 first.
+- **Out, the key path:** the config of SSH cannot hold a path with a double
+  quote, a line end or `${`, and on macOS and Linux a backslash. `odd` then
+  changes nothing.
+- **The warning about your SSH connection:** in `tmux` or `screen` under
+  `sudo`, `odd` cannot see the connection, and gives no warning.
+- **Undo of the Tailscale part from odd 2026.12.1 or older:** the record does
+  not say if the computer was on a tailnet before, so undo logs out.
 - **Linux, Tailscale with no service:** when `odd` starts `tailscaled`
   itself, it uses userspace networking. Other computers on the tailnet reach
   the SSH server of this computer. Programs on this computer do not reach
