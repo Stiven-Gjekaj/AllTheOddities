@@ -183,11 +183,12 @@ Undo puts back each value before, or deletes a value that did not exist.
 | Host | What it changes |
 | :-- | :-- |
 | macOS | `ComputerName`, `LocalHostName` and `HostName` with `scutil` |
-| Linux | `hostnamectl set-hostname`, and the old name on the `127.0.1.1` line of `/etc/hosts` |
+| Linux | `hostnamectl set-hostname --static --transient`, and the old name on the `127.0.1.1` line of `/etc/hosts` |
 | Windows | `Rename-Computer`. The new name comes after the next restart. |
 
 The name has 1 to 63 letters, digits and hyphens, and at most 15 characters
-on Windows. Undo sets the old names back.
+on Windows. Undo sets the old names back. On Linux, the pretty name, such as
+`Ann's Laptop`, stays as it is.
 
 ## odd hosts
 
@@ -205,11 +206,16 @@ keeps each line that the person wrote.
 | Host | The network in use | What it changes |
 | :-- | :-- | :-- |
 | macOS | The service of the interface of the default route | `networksetup -setdnsservers` |
-| Linux | The NetworkManager connection of the device of the default route | `ipv4.dns` and `ipv4.ignore-auto-dns` with `nmcli`, then `nmcli connection up` |
-| Windows | The interface of the default route with the lowest metric | `Set-DnsClientServerAddress` |
+| Linux | The NetworkManager connection of the device of the default route | `ipv4.dns` and `ipv4.ignore-auto-dns` with `nmcli`, then `nmcli device reapply` |
+| Windows | The interface of the default route with the lowest sum of the two metrics | `Set-DnsClientServerAddress` |
 
 Undo puts back the servers before, or the servers of DHCP when there were
-none.
+none. On a Linux connection with a static address, there are no servers of
+DHCP, so `reset` changes nothing and says so.
+
+On Linux, the network stays up. When NetworkManager cannot take the servers
+in that way, `odd` starts the connection again. In an SSH session, `odd`
+gives a warning first. When the start fails, `odd` puts back the old servers.
 
 ## odd wifi-pass
 
@@ -219,7 +225,7 @@ the current one.
 | Host | The current network | The password |
 | :-- | :-- | :-- |
 | macOS | `ipconfig getsummary` of the Wi-Fi device | The keychain, with `security`. macOS asks for your password. |
-| Linux | `nmcli dev wifi`, the active line | `nmcli -s` of the connection |
+| Linux | `nmcli dev wifi`, the active line | `nmcli -s` of the connection for that network |
 | Windows | `netsh wlan show interfaces` | `netsh wlan show profile ... key=clear` |
 
 `--qr` prints a code in the format `WIFI:T:WPA;S:<name>;P:<password>;;`,
@@ -233,10 +239,15 @@ which the camera of a phone reads to join the network.
 | :-- | :-- |
 | Windows | A rule `odd-<port>-<tcp|udp>` of `netsh advfirewall` |
 | Linux with ufw active | `ufw allow <port>/<proto>` |
-| Linux with firewalld running | `firewall-cmd --permanent --add-port`, then `--reload` |
+| Linux with firewalld running | `firewall-cmd --add-port` for now, and `--permanent --add-port` for each later start |
 
-On a Linux with no firewall, the port is open already, and `odd` changes
-nothing. Undo closes the port.
+On a Linux with no ufw and no firewalld that runs, `odd` changes nothing and
+says so. Another firewall can still close the port.
+
+Undo closes each port that `odd` opened, and puts back each rule that
+`odd firewall close` deleted. A port that was open before `odd` stays open.
+When the port is the one of your SSH session, `odd` gives a warning before it
+closes the port.
 
 ## odd share
 
@@ -244,7 +255,8 @@ nothing. Undo closes the port.
 `http://<address>:<port>/<token>/`, and prints a QR code of the link. The
 token is 16 random bytes. A request without it, or for a path outside the
 shared folder, gets 404. It answers GET only. It changes nothing on the
-computer. On the first run, the firewall of macOS or Windows can ask to let
+computer. When a folder has hidden files, such as `.env`, `odd` gives a
+warning, because the link shows them too. On the first run, the firewall of macOS or Windows can ask to let
 `odd` take connections.
 
 ## odd expose
@@ -275,7 +287,8 @@ your home directory. Undo puts back the files before.
 
 Windows Home has no Remote Desktop server, and `odd` says so. On Linux, set
 the user name and the password in Settings, because `grdctl` takes them only
-on the command line. Undo turns it off.
+on the command line. Undo turns off only what `odd` turned on. Remote access
+that was on before stays on.
 
 ## odd font
 
@@ -304,8 +317,15 @@ copied, and their registry values.
    store of the distribution on Linux, the store of the user on Windows
    (Windows asks you).
 
-It uses the `openssl` of the host (Git for Windows has one). Undo removes the
-trust, and keeps the files. Firefox has its own store: import `ca.pem` there.
+Only you can open the folder. It uses the `openssl` of the host (Git for
+Windows has one). Undo removes the trust, and keeps the files. Firefox has
+its own store: import `ca.pem` there.
+
+On Linux, the authority goes into the first of these folders that exists and
+has its update command: `/etc/pki/trust/anchors` (openSUSE),
+`/etc/ca-certificates/trust-source/anchors` (Arch),
+`/etc/pki/ca-trust/source/anchors` (Fedora),
+`/usr/local/share/ca-certificates` (Debian).
 
 ## odd autostart
 
@@ -357,9 +377,10 @@ clock jumps by hours after each switch. One side is enough:
 - On Windows (the better side): `odd dualboot-clock` sets
   `RealTimeIsUniversal` = 1, from the next restart.
 - On Linux: `odd dualboot-clock --linux-local` runs
-  `timedatectl set-local-rtc 1`.
+  `timedatectl set-local-rtc 1`. The time that the system shows does not
+  change.
 
-Undo puts back the setting before.
+When the setting is there already, `odd` changes nothing, and undo keeps it.
 
 ## odd break
 
