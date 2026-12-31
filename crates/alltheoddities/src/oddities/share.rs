@@ -1,7 +1,7 @@
 //! `odd share`: serve a file or a folder on the local network until Ctrl+C.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ impl Oddity for Share {
         }
         let listener = TcpListener::bind(("0.0.0.0", port)).context("could not open the port")?;
         let port = listener.local_addr()?.port();
-        let url = format!("http://{}:{port}/{}/", lan_ip(), token()?);
+        let url = format!("http://{}:{port}/{}/", address(ctx, lan_ip()), token()?);
         ctx.say(&format!("Sharing {} until Ctrl+C at:", root.display()));
         ctx.say(&url);
         ctx.say("");
@@ -90,13 +90,24 @@ pub fn token() -> Result<String> {
 }
 
 /// The address of this computer on the local network: the local address of
-/// a UDP socket connected to 1.1.1.1. A UDP connect sends no packet.
-fn lan_ip() -> String {
+/// a UDP socket connected to 1.1.1.1. A UDP connect sends no packet. None
+/// when the computer has no route to a network.
+fn lan_ip() -> Option<IpAddr> {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| s.connect("1.1.1.1:80").map(|()| s))
         .and_then(|s| s.local_addr())
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".into())
+        .map(|a| a.ip())
+        .ok()
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+}
+
+/// The address for the link.
+fn address(ctx: &mut Ctx<'_>, found: Option<IpAddr>) -> IpAddr {
+    found.unwrap_or_else(|| {
+        ctx.say("Warning: odd found no network address, so this link works only on this computer.");
+        ctx.say("For another device, put the address of this computer in the place of 127.0.0.1.");
+        IpAddr::from([127, 0, 0, 1])
+    })
 }
 
 /// Answers each connection on its own thread. It runs until the process ends.
@@ -311,6 +322,7 @@ fn page(entries: &[(String, bool)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestCtx;
     const TOKEN: &str = "00112233445566778899aabbccddeeff";
 
     /// A server on a free port of 127.0.0.1 for `root`. Gives its port.
@@ -459,6 +471,26 @@ mod tests {
             text.ends_with("hello")
         });
         assert!(again);
+    }
+
+    #[test]
+    fn a_link_for_this_computer_only_has_a_warning() {
+        let mut t = TestCtx::new(Os::Linux);
+        let ip = address(&mut t.ctx(), None);
+        assert_eq!(ip.to_string(), "127.0.0.1");
+        assert!(
+            t.output().contains("only on this computer"),
+            "{}",
+            t.output()
+        );
+    }
+
+    #[test]
+    fn a_link_for_the_network_has_no_warning() {
+        let mut t = TestCtx::new(Os::Linux);
+        let found = IpAddr::from([192, 168, 1, 5]);
+        assert_eq!(address(&mut t.ctx(), Some(found)), found);
+        assert_eq!(t.output(), "");
     }
 
     #[test]
