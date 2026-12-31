@@ -89,13 +89,20 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
             // sshd keeps the first value that it reads. Another file, such as
             // 50-cloud-init.conf of Ubuntu, can turn passwords on first. Ask
             // sshd for the value that it uses.
-            let effective = ctx.query(sshd, &["-T"])?;
-            Ok(match still_on(&effective.stdout) {
-                Some(line) => {
-                    Output::fail(1, &format!("another file wins: sshd still says {line}"))
+            let effective = match person(ctx) {
+                // With a name, sshd also reads the Match blocks. On Windows it
+                // cannot look up the groups of a person here.
+                Some(name) if ctx.host.os != Os::Windows => {
+                    let spec = format!("user={name},host=localhost,addr=127.0.0.1");
+                    ctx.query(sshd, &["-T", "-C", &spec])?
                 }
-                None => effective,
-            })
+                _ => ctx.query(sshd, &["-T"])?,
+            };
+            let why = match still_on(&effective.stdout) {
+                Some(line) => Some(format!("another file wins: sshd still says {line}")),
+                None => refuses_keys(ctx, &effective.stdout, &new),
+            };
+            Ok(why.map_or(effective, |why| Output::fail(1, &why)))
         });
         let good = check.as_ref().is_ok_and(|o| o.success());
         if !good {
@@ -144,6 +151,57 @@ fn still_on(text: &str) -> Option<String> {
     .find_map(|name| {
         let value = setting(text, name)?;
         (!value.eq_ignore_ascii_case("no")).then(|| format!("{name} {value}"))
+    })
+}
+
+/// The account whose keys `odd` adds.
+fn person<'a>(ctx: &'a Ctx<'_>) -> Option<&'a str> {
+    let name = |key: &str| ctx.env.get(key).map(String::as_str);
+    name("SUDO_USER").or_else(|| name("USER"))
+}
+
+/// Why the server would not take a key from the file that `odd` writes. `text`
+/// is from `sshd -T`, and `config` is the text of the config file.
+fn refuses_keys(ctx: &Ctx<'_>, text: &str, config: &str) -> Option<String> {
+    if let Some(value) = setting(text, "pubkeyauthentication")
+        && value.eq_ignore_ascii_case("no")
+    {
+        return Some("the server takes no key: sshd says pubkeyauthentication no".into());
+    }
+    // Each word is one way to log in, and a way can need several methods.
+    if let Some(ways) = setting(text, "authenticationmethods")
+        && !ways.split_whitespace().any(|way| {
+            way == "any"
+                || way
+                    .split(',')
+                    .all(|m| m.split(':').next() == Some("publickey"))
+        })
+    {
+        return Some(format!(
+            "a key alone is not enough: sshd says authenticationmethods {ways}"
+        ));
+    }
+    let path = super::keys::authorized_keys_path(ctx);
+    if ctx.host.os == Os::Windows {
+        // The file of the administrators counts only through its Match block.
+        let name = "administrators_authorized_keys";
+        let named = |l: &str| !l.trim_start().starts_with('#') && l.contains(name);
+        return (!config.lines().any(named))
+            .then(|| format!("the server does not read {name}: no line of sshd_config names it"));
+    }
+    let files = setting(text, "authorizedkeysfile")?;
+    let user = person(ctx).unwrap_or_default();
+    let home = ctx.home.to_string_lossy();
+    // An absolute path takes the place of the home directory in a join.
+    let read = files.split_whitespace().any(|file| {
+        let file = file.replace("%h", &home).replace("%u", user);
+        ctx.home.join(file) == path
+    });
+    (!read).then(|| {
+        format!(
+            "the server does not read {}: sshd says authorizedkeysfile {files}",
+            path.display()
+        )
     })
 }
 
@@ -297,6 +355,46 @@ mod tests {
         ));
         assert!(!off_with("kbdinteractiveauthentication yes\nusepam yes"));
         assert!(!off_with("challengeresponseauthentication yes"));
+    }
+
+    #[test]
+    fn a_server_that_does_not_take_the_keys_puts_back_the_config() {
+        for good in [
+            "pubkeyauthentication yes",
+            "authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2",
+            "authorizedkeysfile /etc/ssh/keys/%u %h/.ssh/authorized_keys",
+            "authenticationmethods any",
+            "authenticationmethods publickey,password publickey",
+        ] {
+            assert!(off_with(good), "{good}");
+        }
+        for bad in [
+            "pubkeyauthentication no",
+            "authorizedkeysfile /etc/ssh/keys/%u",
+            "authorizedkeysfile none",
+            "authenticationmethods publickey,password",
+            "authenticationmethods publickey,keyboard-interactive:pam",
+        ] {
+            assert!(!off_with(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sshd_answers_for_the_person_who_logs_in() {
+        let mut t = host(Os::Linux, WITH_INCLUDE);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        apply(&mut t.ctx(), Ok(1)).unwrap();
+        let spec = "user=you,host=localhost,addr=127.0.0.1";
+        let want = [SSHD_UNIX, "-T", "-C", spec];
+        assert!(t.runner.calls().iter().any(|c| *c == want));
+    }
+
+    #[test]
+    fn windows_wants_the_line_that_names_the_keys_of_administrators() {
+        let mut t = host(Os::Windows, "Port 22\r\n#Match Group administrators\r\n");
+        let err = apply(&mut t.ctx(), Ok(1)).unwrap_err().to_string();
+        assert!(err.contains("administrators_authorized_keys"), "{err}");
+        assert_eq!(config(&mut t), "Port 22\r\n#Match Group administrators\r\n");
     }
 
     #[test]
