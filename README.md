@@ -133,7 +133,7 @@ check.
 | Oddity | What it does | Hosts | Label |
 | :-- | :-- | :-- | :-- |
 | `odd ssh` | Makes SSH ready: connect out to GitHub, let others connect in, and join Tailscale | all | experimental |
-| `odd path` | Adds a directory to the PATH of the user for good, and lists the PATH | all | experimental |
+| `odd path` | Adds or removes a directory of the PATH of the user for good, and lists the PATH | all | experimental |
 | `odd git` | Sets the commit name and email for each folder, and signs commits with the SSH key | all | experimental |
 | `odd env` | Sets an environment variable of the user for good | all | experimental |
 | `odd tweaks` | Applies the developer settings of a fresh computer, such as hidden files and long paths | all | experimental |
@@ -196,6 +196,7 @@ and the Tailscale part need an administrator.
 ```bash
 odd path add ~/tools/bin
 odd path list
+odd path remove ~/tools/bin
 odd path --undo
 ```
 
@@ -204,6 +205,7 @@ odd path --undo
 ```bash
 odd git add ~/work --name "Ann Lee" --email ann@work.example --sign
 odd env set EDITOR nvim
+odd env unset EDITOR
 odd tweaks                      # the tweaks of this host, on or off
 odd tweaks apply --user-only    # the ones that need no administrator
 sudo odd hostname studio
