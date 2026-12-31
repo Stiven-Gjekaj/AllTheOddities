@@ -108,6 +108,69 @@ fn unit_path(ctx: &Ctx<'_>, name: &str) -> PathBuf {
         .join(unit_name(name))
 }
 
+/// The start of each unit that odd writes.
+fn unit_head(name: &str) -> String {
+    format!("[Unit]\nDescription=odd autostart {name}\n")
+}
+
+/// The start of each launch agent that odd writes.
+fn agent_head(name: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.odd.{name}</string>\n  <key>ProgramArguments</key>\n"
+    )
+}
+
+/// Who made the entry with this name.
+#[derive(PartialEq)]
+enum Entry {
+    None,
+    Odd,
+    Other,
+}
+
+fn entry(ctx: &Ctx<'_>, name: &str) -> Result<Entry> {
+    let (path, head) = match ctx.host.os {
+        Os::MacOs => (agent_path(ctx, name), agent_head(name)),
+        Os::Linux => (unit_path(ctx, name), unit_head(name)),
+        Os::Windows => {
+            // A Run value has no place for a mark, so the record tells.
+            let value = format!("odd-{name}");
+            if crate::winreg::read(ctx, RUN_KEY, &value)?.is_none() {
+                return Ok(Entry::None);
+            }
+            let recorded = state::steps(ctx, NAME)?
+                .iter()
+                .any(|s| belongs(s, name, ctx));
+            return Ok(if recorded { Entry::Odd } else { Entry::Other });
+        }
+    };
+    if path.symlink_metadata().is_err() {
+        return Ok(Entry::None);
+    }
+    let made = matches!(state::read_text(&path), Ok(Some(text)) if text.starts_with(&head));
+    Ok(if made { Entry::Odd } else { Entry::Other })
+}
+
+/// True for a recorded step of the command with this name.
+fn belongs(step: &Undo, name: &str, ctx: &Ctx<'_>) -> bool {
+    let path = match ctx.host.os {
+        Os::MacOs => agent_path(ctx, name),
+        _ => unit_path(ctx, name),
+    };
+    let ids = [
+        path.to_string_lossy().into_owned(),
+        unit_name(name),
+        format!("odd-{name}"),
+    ];
+    match step {
+        Undo::RestoreFile { path: p, .. } => *p == path,
+        Undo::Run { args, .. } | Undo::SetValue { args, .. } => {
+            args.iter().any(|a| ids.contains(a))
+        }
+        _ => false,
+    }
+}
+
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -179,7 +242,7 @@ fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
 
 /// Writes a new file, and records that undo deletes it.
 fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
-    let before = std::fs::read_to_string(path).ok();
+    let before = state::read_text(path)?;
     state::record(
         ctx,
         NAME,
@@ -193,6 +256,9 @@ fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()
 }
 
 fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
+    if entry(ctx, name)? == Entry::Other {
+        bail!("this computer has an entry {name} that odd did not make. Use another name");
+    }
     match ctx.host.os {
         Os::MacOs => {
             let path = agent_path(ctx, name);
@@ -201,7 +267,8 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
                 .map(|a| format!("    <string>{}</string>\n", xml(a)))
                 .collect();
             let text = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.odd.{name}</string>\n  <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+                "{}  <array>\n{args}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n",
+                agent_head(name)
             );
             // Undo runs newest first: unload, then delete the file.
             write_new(ctx, &path, &text)?;
@@ -212,7 +279,8 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
         Os::Linux => {
             let path = unit_path(ctx, name);
             let text = format!(
-                "[Unit]\nDescription=odd autostart {name}\n\n[Service]\nExecStart={}\n\n[Install]\nWantedBy=default.target\n",
+                "{}\n[Service]\nExecStart={}\n\n[Install]\nWantedBy=default.target\n",
+                unit_head(name),
                 systemd_line(command)
             );
             let unit = unit_name(name);
@@ -235,6 +303,9 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
 }
 
 fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
+    if entry(ctx, name)? == Entry::Other {
+        bail!("odd did not make the entry {name}, so odd keeps it");
+    }
     match ctx.host.os {
         Os::MacOs => {
             let path = agent_path(ctx, name);
@@ -299,6 +370,13 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
                 .collect()
         }
     };
+    let mut ours = Vec::new();
+    for name in names {
+        if entry(ctx, &name)? == Entry::Odd {
+            ours.push(name);
+        }
+    }
+    let names = ours;
     if names.is_empty() {
         ctx.say("odd autostart has added no command.");
     }
@@ -482,5 +560,56 @@ mod tests {
         assert_eq!(line(r"C:\my dir\"), r#""C:\my dir\\""#);
         assert_eq!(line(r#"say \"hi""#), r#""say \\\"hi\"""#);
         assert_eq!(line(r"C:\dir\"), r"C:\dir\");
+    }
+
+    #[test]
+    fn an_entry_of_the_person_stays() {
+        for (os, rel) in [
+            (Os::Linux, ".config/systemd/user/odd-jobs.service"),
+            (Os::MacOs, "Library/LaunchAgents/com.odd.jobs.plist"),
+        ] {
+            let mut t = host(os);
+            let path = t.home().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "mine").unwrap();
+            assert_eq!(odd(&mut t, &["remove", "jobs"]), Exit::Failed);
+            assert_eq!(odd(&mut t, &["add", "jobs", "--", "/x"]), Exit::Failed);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+            assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
+            t.out.clear();
+            odd(&mut t, &["list"]);
+            assert!(!t.output().contains("jobs"), "{}", t.output());
+        }
+    }
+
+    /// The answer of `reg` for the Run key with one value in it.
+    fn run_value(t: &TestCtx, name: &str) {
+        let out = Output::ok(&format!(
+            "\r\n{RUN_KEY}\r\n    {name}    REG_SZ    C:\\x.exe\r\n"
+        ));
+        t.runner.answer("reg", &["query", RUN_KEY], out.clone());
+        t.runner.answer("reg", &["query", RUN_KEY, "/v", name], out);
+    }
+
+    #[test]
+    fn a_run_value_of_the_person_stays() {
+        let mut t = host(Os::Windows);
+        run_value(&t, "odd-jobs");
+        assert_eq!(odd(&mut t, &["remove", "jobs"]), Exit::Failed);
+        assert_eq!(odd(&mut t, &["add", "jobs", "--", "x"]), Exit::Failed);
+        odd(&mut t, &["list"]);
+        assert!(t.output().contains("no command"), "{}", t.output());
+        let calls = t.runner.calls();
+        assert!(calls.iter().all(|c| c[1] == "query"), "{calls:?}");
+    }
+
+    #[test]
+    fn list_shows_the_run_value_of_odd() {
+        let mut t = host(Os::Windows);
+        odd(&mut t, &ARGS);
+        run_value(&t, "odd-sync");
+        t.out.clear();
+        odd(&mut t, &["list"]);
+        assert_eq!(t.output().trim(), "sync");
     }
 }
