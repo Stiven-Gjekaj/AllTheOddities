@@ -256,6 +256,14 @@ fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()
 }
 
 fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
+    // The login starts the command in another folder than this one.
+    let program = std::path::Path::new(&command[0]);
+    if program.components().count() > 1 && !command[0].starts_with(['/', '\\', '%']) {
+        let full = program.is_absolute() || command[0].get(1..2) == Some(":");
+        if !full {
+            bail!("{} is a relative path. Give the full path", command[0]);
+        }
+    }
     let old = entry(ctx, name)?;
     if old == Entry::Other {
         bail!("this computer has an entry {name} that odd did not make. Use another name");
@@ -761,5 +769,18 @@ mod tests {
         t.runner.answer("reg", &read, mine);
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
         assert!(!t.runner.calls().iter().any(|c| c[1] == "delete"));
+    }
+
+    #[test]
+    fn a_relative_path_is_refused() {
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let mut t = host(os);
+            let args = ["add", "x", "--", "./sync.sh"];
+            assert_eq!(odd(&mut t, &args), Exit::Failed);
+            assert!(t.output().contains("full path"), "{}", t.output());
+        }
+        let mut t = host(Os::Windows);
+        let args = ["add", "x", "--", r"C:\tools\sync.exe"];
+        assert_eq!(odd(&mut t, &args), Exit::Done);
     }
 }
