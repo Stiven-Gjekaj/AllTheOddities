@@ -327,6 +327,11 @@ fn restart_finder(ctx: &mut Ctx<'_>) -> Result<()> {
 
 fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
     let os = ctx.host.os;
+    if os == Os::MacOs && ctx.env.contains_key("SUDO_USER") {
+        ctx.say("These settings belong to one person, and sudo changes the ones of root.");
+        ctx.say("Run odd tweaks apply without sudo.");
+        return Ok(Exit::Usage);
+    }
     for name in only {
         if !of_host(os).any(|t| t.name == name) {
             let names: Vec<&str> = of_host(os).map(|t| t.name).collect();
@@ -712,5 +717,13 @@ mod tests {
             .map(|c| c[0].as_str())
             .collect();
         assert_eq!(changes, ["defaults", "killall", "defaults", "killall"]);
+    }
+
+    #[test]
+    fn macos_under_sudo_changes_nothing() {
+        let mut t = macos();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Usage);
+        assert!(t.runner.calls().is_empty());
     }
 }
