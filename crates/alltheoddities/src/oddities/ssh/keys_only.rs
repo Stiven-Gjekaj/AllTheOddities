@@ -57,18 +57,27 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
             config.display()
         );
     };
-    let includes_dir = text.lines().any(|l| {
-        let l = l.trim();
-        l.starts_with("Include") && l.contains("sshd_config.d")
-    });
+    // sshd keeps the first value that it reads. So the directory is of use only
+    // when its line comes before each line about passwords and each Match.
+    let mut words = text.lines().map(|l| l.trim().to_lowercase());
+    let includes_dir = words
+        .find(|l| {
+            l.starts_with("match ")
+                || l.starts_with("passwordauthentication")
+                || l.starts_with("kbdinteractiveauthentication")
+                || l.starts_with("challengeresponseauthentication")
+                || (l.starts_with("include") && l.contains("sshd_config.d"))
+        })
+        .is_some_and(|l| l.starts_with("include"));
     let drop_in = ctx.sys_path("/etc/ssh/sshd_config.d/00-odd.conf");
     let (path, before, new) = if includes_dir && ctx.host.os != Os::Windows {
         let before = std::fs::read_to_string(&drop_in).ok();
         let body = format!("# odd ssh: keys only. odd ssh --undo removes this file.\n{BODY}\n");
         (drop_in, before, body)
     } else {
-        let is_match = |l: &str| l.trim_start().starts_with("Match ");
-        let new = crate::block::upsert_before(&text, BLOCK, BODY, "#", &is_match);
+        // The block goes to the top, for the same reason.
+        let rest = crate::block::remove(&text, BLOCK, "#");
+        let new = crate::block::upsert_before(&rest, BLOCK, BODY, "#", &|_: &str| true);
         (config.clone(), Some(text.clone()), new)
     };
     if before.as_deref() == Some(new.as_str()) {
@@ -430,6 +439,38 @@ mod tests {
             !text.replace("\r\n", "").contains('\n'),
             "CRLF kept: {text:?}"
         );
+    }
+
+    /// The first value of a setting in the config, as sshd reads it.
+    fn first(text: &str) -> &str {
+        let mut lines = text.lines();
+        lines
+            .find(|l| l.starts_with("PasswordAuthentication"))
+            .unwrap()
+    }
+
+    #[test]
+    fn goes_before_a_line_that_turns_passwords_on() {
+        let old = "Port 22\nPasswordAuthentication yes\nUsePAM yes\n";
+        for tail in ["", "include /etc/ssh/sshd_config.d/*.conf\n"] {
+            let mut t = host(Os::Linux, &format!("{old}{tail}"));
+            apply(&mut t.ctx(), Ok(1)).unwrap();
+            let text = config(&mut t);
+            assert_eq!(first(&text), "PasswordAuthentication no", "{text}");
+            let mut none = |_: &str, _: &str, _: &mut crate::ctx::Ctx<'_>| Ok(());
+            crate::state::undo(&mut t.ctx(), "ssh", &mut none).unwrap();
+            assert_eq!(config(&mut t), format!("{old}{tail}"));
+        }
+    }
+
+    #[test]
+    fn a_block_of_an_older_version_moves_to_the_top() {
+        let old = crate::block::upsert("PasswordAuthentication yes\n", BLOCK, BODY, "#");
+        let mut t = host(Os::Linux, &old);
+        apply(&mut t.ctx(), Ok(1)).unwrap();
+        let text = config(&mut t);
+        assert_eq!(first(&text), "PasswordAuthentication no", "{text}");
+        assert_eq!(text.matches("PasswordAuthentication no").count(), 1);
     }
 
     #[test]
