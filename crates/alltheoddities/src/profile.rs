@@ -4,16 +4,19 @@ use std::path::PathBuf;
 
 use crate::ctx::Ctx;
 
-/// The files that a login shell reads. bash reads ~/.bash_profile in place
-/// of ~/.profile when it exists, and zsh reads ~/.zprofile.
+/// The files that a login shell reads. zsh reads `.zprofile` in `ZDOTDIR`, or
+/// in the home directory. bash reads only the first of `~/.bash_profile`,
+/// `~/.bash_login` and `~/.profile` that exists.
 pub fn profiles(ctx: &Ctx<'_>, shell: &str) -> Vec<PathBuf> {
     let mut files = vec![ctx.home.join(".profile")];
     if shell.ends_with("zsh") {
-        files.push(ctx.home.join(".zprofile"));
+        let dir = ctx.var("ZDOTDIR").filter(|d| d.starts_with('/'));
+        let dir = dir.map_or_else(|| ctx.home.clone(), PathBuf::from);
+        files.push(dir.join(".zprofile"));
     }
-    let bash_profile = ctx.home.join(".bash_profile");
-    if shell.ends_with("bash") && bash_profile.exists() {
-        files.push(bash_profile);
+    if shell.ends_with("bash") {
+        let own = [".bash_profile", ".bash_login"].map(|f| ctx.home.join(f));
+        files.extend(own.into_iter().find(|f| f.exists()));
     }
     files
 }
@@ -42,6 +45,29 @@ mod tests {
             files,
             vec![t.home().join(".profile"), t.home().join(".zprofile")]
         );
+    }
+
+    #[test]
+    fn zsh_reads_the_zprofile_of_zdotdir() {
+        let mut t = TestCtx::new(Os::MacOs);
+        let mut last = |dir: &str| {
+            t.env.insert("ZDOTDIR".into(), dir.into());
+            profiles(&t.ctx(), "/bin/zsh").pop().unwrap()
+        };
+        assert_eq!(last("/z"), PathBuf::from("/z/.zprofile"));
+        let home = last("not/full");
+        assert!(home.ends_with("home/.zprofile"), "{}", home.display());
+    }
+
+    #[test]
+    fn bash_reads_the_first_of_its_own_files() {
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.home()).unwrap();
+        for file in [".bash_login", ".bash_profile"] {
+            std::fs::write(t.home().join(file), "").unwrap();
+            let files = profiles(&t.ctx(), "/bin/bash");
+            assert_eq!(files, [t.home().join(".profile"), t.home().join(file)]);
+        }
     }
 
     #[test]
