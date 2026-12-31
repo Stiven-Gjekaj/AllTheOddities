@@ -104,6 +104,11 @@ fn unit_name(name: &str) -> String {
     format!("odd-{name}.service")
 }
 
+/// The name of the Run value of Windows.
+fn run_value(name: &str) -> String {
+    format!("odd-{name}")
+}
+
 fn unit_path(ctx: &Ctx<'_>, name: &str) -> PathBuf {
     ctx.home
         .join(".config")
@@ -138,7 +143,7 @@ fn entry(ctx: &Ctx<'_>, name: &str) -> Result<Entry> {
         Os::Linux => (unit_path(ctx, name), unit_head(name)),
         Os::Windows => {
             // A Run value has no place for a mark, so the record tells.
-            let value = format!("odd-{name}");
+            let value = run_value(name);
             if crate::winreg::read(ctx, RUN_KEY, &value)?.is_none() {
                 return Ok(Entry::None);
             }
@@ -164,7 +169,7 @@ fn belongs(step: &Undo, name: &str, ctx: &Ctx<'_>) -> bool {
     let ids = [
         path.to_string_lossy().into_owned(),
         unit_name(name),
-        format!("odd-{name}"),
+        run_value(name),
     ];
     match step {
         Undo::RestoreFile { path: p, .. } => *p == path,
@@ -292,7 +297,7 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             }
         }
         Os::Windows => {
-            let value = format!("odd-{name}");
+            let value = run_value(name);
             let line = windows_line(command);
             crate::winreg::set(ctx, NAME, RUN_KEY, &value, "REG_SZ", &line)?;
         }
@@ -355,7 +360,7 @@ fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
             ctx.change_ok("systemctl", &["--user", "daemon-reload"])?;
         }
         Os::Windows => {
-            let value = format!("odd-{name}");
+            let value = run_value(name);
             ctx.change_ok("reg", &["delete", RUN_KEY, "/v", &value, "/f"])?;
             forget(ctx, name)?;
         }
