@@ -250,9 +250,7 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
     }
     match s {
         Setting::Reg { key, name, on } => {
-            let before = crate::winreg::read(ctx, key, name)?;
-            state::record(ctx, NAME, crate::winreg::undo_step(key, name, before))?;
-            crate::winreg::write(ctx, key, name, "REG_DWORD", on)?;
+            crate::winreg::set(ctx, NAME, key, name, "REG_DWORD", on)?;
         }
         Setting::Defaults {
             domain,
@@ -270,22 +268,16 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
                 ],
                 None => vec!["delete".into(), (*domain).into(), (*key).into()],
             };
-            state::record(
-                ctx,
-                NAME,
-                Undo::Run {
-                    program: "defaults".into(),
-                    args: undo,
-                },
-            )?;
             let word = defaults_word(kind, on);
-            let out = ctx.change(
-                "defaults",
-                &["write", domain, key, &format!("-{kind}"), &word],
-            )?;
-            if !out.success() {
-                bail!("defaults write {domain} {key} failed: {}", out.reason());
-            }
+            let write = ["write", domain, key, &format!("-{kind}"), &word];
+            let query = ["defaults", "read", domain, key];
+            state::change_value(ctx, NAME, &query, ("defaults", undo), &mut |ctx| {
+                let out = ctx.change("defaults", &write)?;
+                if !out.success() {
+                    bail!("defaults write {domain} {key} failed: {}", out.reason());
+                }
+                Ok(())
+            })?;
         }
         Setting::Sysctl { key, on } => {
             let Some(value) = before else {
@@ -672,5 +664,21 @@ mod tests {
         let calls = t.runner.calls();
         let back = calls.iter().rfind(|c| c[1] == "write").unwrap();
         assert_eq!(back[4..], ["-bool", "false"]);
+    }
+
+    #[test]
+    fn undo_keeps_a_value_that_changed_later() {
+        let mut t = windows();
+        odd(&mut t, &["apply", "--only", "file-extensions"]);
+        reg_value(&t, ADV, "HideFileExt", Some("0x2"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(adds(&t).len(), 1);
+
+        let mut t = macos();
+        odd(&mut t, &["apply", "--only", "key-repeat"]);
+        let repeat = ["read", "NSGlobalDomain", "KeyRepeat"];
+        t.runner.answer("defaults", &repeat, Output::ok("4\n"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c.last().unwrap() == "6"));
     }
 }
