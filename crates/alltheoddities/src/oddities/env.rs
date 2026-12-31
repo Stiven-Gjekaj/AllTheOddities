@@ -84,15 +84,20 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
     let shell = ctx.env.get("SHELL").cloned().unwrap_or_default();
     if shell.ends_with("fish") {
         let q = crate::profile::fish_quote(value);
-        let undo = Undo::Run {
-            program: "fish".into(),
-            args: vec!["-c".into(), format!("set -Ue {name}")],
+        let read = fish_read(name);
+        let out = ctx.query("fish", &["-c", &read])?;
+        let undo = out.stdout.lines().find_map(|l| l.strip_prefix(FISH_UNDO));
+        let Some(undo) = undo.filter(|_| out.success()) else {
+            bail!("fish could not read {name}: {}", out.reason());
         };
-        state::record(ctx, NAME, undo)?;
-        let out = ctx.change("fish", &["-c", &format!("set -Ux {name} {q}")])?;
-        if !out.success() {
-            bail!("fish could not set {name}: {}", out.reason());
-        }
+        let undo = ("fish", vec!["-c".into(), undo.to_owned()]);
+        state::change_value(ctx, NAME, &["fish", "-c", &read], undo, &mut |ctx| {
+            let out = ctx.change("fish", &["-c", &format!("set -Ux {name} {q}")])?;
+            if !out.success() {
+                bail!("fish could not set {name}: {}", out.reason());
+            }
+            Ok(())
+        })?;
         ctx.say(&format!("{name} is set for each new fish shell."));
         return Ok(());
     }
@@ -112,6 +117,25 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
     }
     ctx.say(&format!("{name} is set for each new shell."));
     Ok(())
+}
+
+/// The start of the line that [`fish_read`] prints. The config of the person
+/// can print other lines.
+const FISH_UNDO: &str = "odd-undo:";
+
+/// A fish script that prints the command that puts back the universal
+/// variable: its items and its export, or its removal. fish gets each variable
+/// of the environment as a global one, and that one hides the universal one.
+fn fish_read(name: &str) -> String {
+    let print = |flags: &str| {
+        format!("echo {FISH_UNDO}(string escape -- set {flags} {name} ${name} | string join ' ')")
+    };
+    format!(
+        "set -eg {name}; if set -qUx {name}; {}; else if set -qU {name}; {}; \
+         else; echo '{FISH_UNDO}set -Ue {name}'; end",
+        print("-Ux"),
+        print("-Uu"),
+    )
 }
 
 /// The statements of a block. An older `odd` wrote a value with a line break,
@@ -373,6 +397,64 @@ mod tests {
         t.out.clear();
         odd(&mut t, &["list"]);
         assert_eq!(t.output(), "EDITOR\n");
+    }
+
+    fn fish(old: &str) -> TestCtx {
+        let mut t = unix();
+        t.env.insert("SHELL".into(), "/usr/bin/fish".into());
+        t.runner.answer("fish", &[], Output::ok(""));
+        fish_has(&t, old);
+        t
+    }
+
+    /// The command that puts back the value that fish now has for EDITOR.
+    fn fish_has(t: &TestCtx, undo: &str) {
+        let answer = Output::ok(&format!("Hello!\nodd-undo:{undo}\n"));
+        t.runner
+            .answer("fish", &["-c", &fish_read("EDITOR")], answer);
+    }
+
+    /// Runs `odd env set EDITOR nvim`, and fish then has the value.
+    fn fish_set(t: &mut TestCtx, old: &str) {
+        fish_has(t, "set -Ux EDITOR nvim");
+        let read = ["-c", &fish_read("EDITOR")];
+        for _ in 0..2 {
+            let answer = Output::ok(&format!("Hello!\nodd-undo:{old}\n"));
+            t.runner.answer_once("fish", &read, answer);
+        }
+        assert_eq!(odd(t, &["set", "EDITOR", "nvim"]), Exit::Done);
+    }
+
+    #[test]
+    fn fish_undo_puts_back_the_value_before() {
+        for old in ["set -Ux EDITOR 'vim -u x' b", "set -Ue EDITOR"] {
+            let mut t = fish(old);
+            fish_set(&mut t, old);
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+            assert_eq!(*t.runner.calls().last().unwrap(), ["fish", "-c", old]);
+        }
+    }
+
+    #[test]
+    fn fish_undo_keeps_a_value_that_the_person_set_later() {
+        let old = "set -Ue EDITOR";
+        let mut t = fish(old);
+        fish_set(&mut t, old);
+        fish_has(&t, "set -Ux EDITOR hx");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c[2] == old));
+    }
+
+    #[test]
+    fn fish_changes_nothing_when_it_cannot_read_the_value() {
+        let mut t = fish("");
+        t.runner.answer(
+            "fish",
+            &["-c", &fish_read("EDITOR")],
+            Output::fail(127, "x"),
+        );
+        assert_eq!(odd(&mut t, &["set", "EDITOR", "nvim"]), Exit::Failed);
+        assert_eq!(t.runner.calls().len(), 1);
     }
 
     #[test]
