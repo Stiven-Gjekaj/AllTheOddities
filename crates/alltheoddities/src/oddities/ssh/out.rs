@@ -8,7 +8,7 @@ use clap::ArgMatches;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
-use crate::state::{self, Undo};
+use crate::state;
 
 use super::NAME;
 
@@ -208,17 +208,17 @@ fn git_ssh(ctx: &mut Ctx<'_>) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned())
         .replace('\\', "/");
-    let undo = Undo::Run {
-        program: "git".into(),
-        args: vec![
-            "config".into(),
-            "--global".into(),
-            "--unset".into(),
-            "core.sshCommand".into(),
-        ],
-    };
-    state::record(ctx, NAME, undo)?;
-    ctx.change("git", &["config", "--global", "core.sshCommand", &ssh])?;
+    let undo = ["config", "--global", "--unset", "core.sshCommand"];
+    state::change_value(
+        ctx,
+        NAME,
+        &["git", "config", "--global", "core.sshCommand"],
+        ("git", undo.map(String::from).to_vec()),
+        &mut |ctx| {
+            ctx.change("git", &["config", "--global", "core.sshCommand", &ssh])
+                .map(|_| ())
+        },
+    )?;
     ctx.say(&format!("Git uses {ssh} now."));
     Ok(())
 }
@@ -519,5 +519,26 @@ mod tests {
         );
         assert!(!t.home().join(".ssh/config").exists());
         assert!(t.home().join(".ssh/id_ed25519").exists());
+    }
+
+    #[test]
+    fn undo_keeps_a_git_setting_that_the_person_set_later() {
+        let get = ["config", "--global", "core.sshCommand"];
+        let set = ["config", "--global", "core.sshCommand", "C:"];
+        let mut t = host(Os::Windows);
+        t.runner.with_path(&["git"]);
+        t.runner
+            .answer("git", &[&set[..3], &["C:/x"]].concat(), Output::ok(""));
+        t.runner.answer("git", &set, Output::ok(""));
+        t.runner.answer("where", &[], Output::ok("C:\\x\r\n"));
+        // It is not set: for the check, and then for the record.
+        t.runner.answer_once("git", &get, Output::fail(1, ""));
+        t.runner.answer_once("git", &get, Output::fail(1, ""));
+        t.runner.answer("git", &get, Output::ok("C:/x\n"));
+        super::git_ssh(&mut t.ctx()).unwrap();
+        t.runner.answer("git", &get, Output::ok("plink\n"));
+        odd(&mut t, &["--undo"]);
+        let calls = t.runner.calls();
+        assert!(!calls.iter().any(|c| c.contains(&"--unset".into())));
     }
 }
