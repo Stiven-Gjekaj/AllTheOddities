@@ -1,6 +1,8 @@
 //! Which host runs `odd`, and with which rights.
 
 use std::fmt;
+use std::io::ErrorKind;
+use std::path::Path;
 
 /// The operating system of the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -70,6 +72,37 @@ pub fn is_admin() -> bool {
 pub fn is_admin() -> bool {
     // SAFETY: IsUserAnAdmin has no arguments and touches no memory of ours.
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+/// True when the rights of this process are not enough to change a file, or
+/// to delete it with `delete`. False when there is no such file.
+pub fn lacks_rights(path: &Path, delete: bool) -> bool {
+    if path.symlink_metadata().is_err() {
+        return false;
+    }
+    if delete {
+        return path.parent().is_some_and(|dir| !can_write_dir(dir));
+    }
+    let open = std::fs::OpenOptions::new().write(true).open(path);
+    matches!(open, Err(e) if e.kind() == ErrorKind::PermissionDenied)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn can_write_dir(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: access reads the text, which ends with a zero byte and lives
+    // longer than the call.
+    unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Windows has no short check for a folder. The delete itself gives the error.
+#[cfg(windows)]
+fn can_write_dir(_dir: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]

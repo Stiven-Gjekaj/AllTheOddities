@@ -134,20 +134,11 @@ pub fn dispatch(argv: Vec<OsString>, ctx: &mut Ctx<'_>, oddities: &[&dyn Oddity]
         return Exit::Usage;
     }
     if sub.get_flag("undo") {
-        return run_undo(*oddity, ctx);
+        return run_undo(*oddity, &shown, ctx);
     }
-    if !ctx.dry_run && !ctx.is_admin && oddity.needs_admin(sub, ctx) {
-        let again = format!("odd {}", shown.join(" "));
-        ctx.say(&format!(
-            "odd {name} needs an administrator. It changed nothing."
-        ));
-        match ctx.host.os {
-            Os::Windows => ctx.say(&format!(
-                "Run again in a PowerShell that runs as administrator: {again}"
-            )),
-            _ => ctx.say(&format!("Run again with: sudo {again}")),
-        }
-        return Exit::NeedsAdmin;
+    ctx.system_change = oddity.needs_admin(sub, ctx);
+    if !ctx.dry_run && !ctx.is_admin && ctx.system_change {
+        return needs_admin(name, &shown, ctx);
     }
     match oddity.run(sub, ctx) {
         Ok(exit) => exit,
@@ -158,13 +149,36 @@ pub fn dispatch(argv: Vec<OsString>, ctx: &mut Ctx<'_>, oddities: &[&dyn Oddity]
     }
 }
 
-fn run_undo(oddity: &dyn Oddity, ctx: &mut Ctx<'_>) -> Exit {
+/// Says that this run needs an administrator, and how to run it again.
+fn needs_admin(name: &str, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
+    let again = format!("odd {}", args.join(" "));
+    ctx.say(&format!(
+        "odd {name} needs an administrator. It changed nothing."
+    ));
+    match ctx.host.os {
+        Os::Windows => ctx.say(&format!(
+            "Run again in a PowerShell that runs as administrator: {again}"
+        )),
+        _ => ctx.say(&format!("Run again with: sudo {again}")),
+    }
+    Exit::NeedsAdmin
+}
+
+fn run_undo(oddity: &dyn Oddity, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
     let name = oddity.name();
     if !oddity.can_undo() {
         ctx.say(&format!(
             "odd {name} changes nothing, so it has nothing to undo."
         ));
         return Exit::Usage;
+    }
+    // Before the first step: with half of the steps undone, a server can
+    // refuse passwords and have no key.
+    if !ctx.dry_run
+        && !ctx.is_admin
+        && matches!(crate::state::undo_needs_admin(ctx, name), Ok(true))
+    {
+        return needs_admin(name, args, ctx);
     }
     let mut call = |action: &str, arg: &str, ctx: &mut Ctx<'_>| oddity.undo_call(action, arg, ctx);
     let report = match crate::state::undo(ctx, name, &mut call) {
@@ -415,5 +429,102 @@ mod tests {
             row.contains("experimental") && row.contains("A test oddity."),
             "{row}"
         );
+    }
+
+    fn admin_probe() -> Probe {
+        Probe {
+            hosts: ALL,
+            admin: true,
+            undo: true,
+        }
+    }
+
+    #[test]
+    fn undo_of_a_system_change_needs_an_administrator() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("touch", &[], Output::ok(""));
+        t.runner.answer("rm", &[], Output::ok(""));
+        let undo = |t: &mut TestCtx, args: &[&str]| {
+            let args = [&["probe", "--undo"], args].concat();
+            dispatch(argv(&args), &mut t.ctx(), &[&Recorder(admin_probe())])
+        };
+        dispatch(argv(&["probe"]), &mut t.ctx(), &[&Recorder(admin_probe())]);
+        t.is_admin = false;
+        assert_eq!(undo(&mut t, &[]), Exit::NeedsAdmin);
+        assert!(t.runner.calls().is_empty());
+        let again = "Run again with: sudo odd probe --undo";
+        assert!(t.output().contains(again), "{}", t.output());
+        assert_eq!(undo(&mut t, &["--dry-run"]), Exit::Done);
+        assert!(t.runner.calls().is_empty());
+        t.is_admin = true;
+        assert_eq!(undo(&mut t, &[]), Exit::Done);
+        assert_eq!(t.runner.calls(), [["rm", "x"]]);
+    }
+
+    #[test]
+    fn undo_of_a_change_for_the_person_needs_no_administrator() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.is_admin = false;
+        t.runner.answer("rm", &[], Output::ok(""));
+        let p = Recorder(Probe {
+            admin: false,
+            ..admin_probe()
+        });
+        dispatch(argv(&["probe"]), &mut t.ctx(), &[&p]);
+        let exit = dispatch(argv(&["probe", "--undo"]), &mut t.ctx(), &[&p]);
+        assert_eq!(exit, Exit::Done);
+    }
+
+    /// The record of an older version does not say who made the change.
+    #[cfg(unix)]
+    #[test]
+    fn undo_in_a_folder_of_the_administrator_needs_an_administrator() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = TestCtx::new(Os::Linux);
+        let path = t.sys("/etc/x/odd.conf");
+        t.ctx().write_file(&path, "a").unwrap();
+        let step = crate::state::Undo::RestoreFile {
+            path: path.clone(),
+            before: None,
+            after_sha256: crate::state::sha256_hex(b"a"),
+        };
+        crate::state::record(&mut t.ctx(), "probe", step).unwrap();
+        let mode = |m| {
+            let mode = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(path.parent().unwrap(), mode).unwrap();
+        };
+        mode(0o555);
+        t.is_admin = false;
+        let undo = argv(&["probe", "--undo"]);
+        let exit = dispatch(undo, &mut t.ctx(), &[&admin_probe()]);
+        mode(0o755);
+        assert_eq!(exit, Exit::NeedsAdmin);
+        assert!(path.exists());
+    }
+
+    /// A probe that records its change.
+    struct Recorder(Probe);
+
+    impl Oddity for Recorder {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn summary(&self) -> &'static str {
+            self.0.summary()
+        }
+        fn hosts(&self) -> &'static [Os] {
+            self.0.hosts
+        }
+        fn needs_admin(&self, _m: &clap::ArgMatches, _ctx: &Ctx<'_>) -> bool {
+            self.0.admin
+        }
+        fn run(&self, _m: &clap::ArgMatches, ctx: &mut Ctx<'_>) -> anyhow::Result<Exit> {
+            let step = crate::state::Undo::Run {
+                program: "rm".into(),
+                args: vec!["x".into()],
+            };
+            crate::state::record(ctx, "probe", step)?;
+            Ok(Exit::Done)
+        }
     }
 }

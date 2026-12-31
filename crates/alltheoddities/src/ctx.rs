@@ -25,6 +25,10 @@ pub struct Ctx<'a> {
     /// real run.
     pub root: Option<PathBuf>,
     pub is_admin: bool,
+    /// True when this run changes the system, so its undo needs an
+    /// administrator too. `odd` sets it when `needs_admin` is true. An oddity
+    /// that finds it out later in `run` sets it before its first change.
+    pub system_change: bool,
     pub runner: &'a dyn Runner,
     pub ask: &'a dyn Ask,
     pub http: &'a dyn Http,

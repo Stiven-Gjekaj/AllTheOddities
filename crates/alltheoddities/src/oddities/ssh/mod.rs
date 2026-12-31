@@ -128,7 +128,8 @@ impl Oddity for Ssh {
                 ),
             },
         };
-        if (parts.inbound || parts.tailscale) && !ctx.is_admin && !ctx.dry_run {
+        ctx.system_change = parts.inbound || parts.tailscale;
+        if ctx.system_change && !ctx.is_admin && !ctx.dry_run {
             ctx.say("This part of odd ssh needs an administrator. It changed nothing.");
             let mut again = vec!["odd ssh"];
             if parts.out {

@@ -62,6 +62,7 @@ pub fn run() -> i32 {
         env,
         root: None,
         is_admin: host::is_admin(),
+        system_change: false,
         http: &net::HostHttp,
         runner: &run::HostRunner,
         ask: ask.as_ref(),

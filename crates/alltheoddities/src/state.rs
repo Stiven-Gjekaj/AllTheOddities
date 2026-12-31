@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ctx::Ctx;
+use crate::host::lacks_rights;
 
 /// One step that reverts one change.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
@@ -59,6 +60,10 @@ impl Undo {
 #[derive(Serialize, Deserialize, Default)]
 struct File {
     steps: Vec<Undo>,
+    /// True when a run with the rights of an administrator made a change.
+    /// Version 2026.12.1 and older do not write it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    admin: bool,
 }
 
 /// What `undo` did, and what it skipped, with the reason.
@@ -98,6 +103,18 @@ fn path_of(ctx: &Ctx<'_>, oddity: &str) -> PathBuf {
 /// The recorded steps of an oddity, oldest first.
 pub fn steps(ctx: &Ctx<'_>, oddity: &str) -> Result<Vec<Undo>> {
     Ok(load(&path_of(ctx, oddity), oddity)?.steps)
+}
+
+/// True when the undo of an oddity needs an administrator: a run for the
+/// system made a change, or this process cannot change a file of the record.
+pub fn undo_needs_admin(ctx: &Ctx<'_>, oddity: &str) -> Result<bool> {
+    let file = load(&path_of(ctx, oddity), oddity)?;
+    Ok(file.admin
+        || file.steps.iter().any(|step| match step {
+            Undo::RemoveBlock { path, .. } => lacks_rights(path, false),
+            Undo::RestoreFile { path, before, .. } => lacks_rights(path, before.is_none()),
+            Undo::Run { .. } | Undo::Call { .. } => false,
+        }))
 }
 
 fn load(path: &Path, oddity: &str) -> Result<File> {
@@ -202,8 +219,13 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     }
     let path = path_of(ctx, oddity);
     let mut file = load(&path, oddity)?;
-    if file.steps.contains(&step) {
+    let admin = file.admin || ctx.system_change;
+    if file.steps.contains(&step) && admin == file.admin {
         return Ok(());
+    }
+    file.admin = admin;
+    if file.steps.contains(&step) {
+        return save(ctx, &path, &file);
     }
     if let Undo::RestoreFile {
         path: p,
@@ -280,7 +302,11 @@ pub fn undo(
     }
     if !ctx.dry_run {
         kept.reverse();
-        save(ctx, &path, &File { steps: kept })?;
+        let left = File {
+            steps: kept,
+            admin: file.admin,
+        };
+        save(ctx, &path, &left)?;
     }
     Ok(report)
 }

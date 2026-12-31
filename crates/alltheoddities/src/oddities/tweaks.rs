@@ -329,7 +329,8 @@ fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
             todo.push(t);
         }
     }
-    if !ctx.is_admin && !ctx.dry_run && todo.iter().any(|t| t.admin) {
+    ctx.system_change = todo.iter().any(|t| t.admin);
+    if !ctx.is_admin && !ctx.dry_run && ctx.system_change {
         let names: Vec<&str> = todo.iter().filter(|t| t.admin).map(|t| t.name).collect();
         ctx.say(&format!(
             "{} need an administrator. odd changed nothing.",
