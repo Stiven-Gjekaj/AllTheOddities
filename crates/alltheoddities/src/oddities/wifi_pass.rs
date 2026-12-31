@@ -131,6 +131,8 @@ fn current(ctx: &Ctx<'_>) -> Result<Option<String>> {
     })
 }
 
+/// The password of a saved network. None only for an open network: a password
+/// that `odd` cannot read is an error.
 fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
     let out = match ctx.host.os {
         Os::MacOs => ctx.query(
@@ -144,27 +146,58 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
                 "-w",
             ],
         )?,
-        Os::Linux => ctx.query(
-            "nmcli",
-            &[
-                "-s",
-                // Else nmcli puts a backslash before each `:` and `\`.
-                "-e",
-                "no",
-                "-g",
-                "802-11-wireless-security.psk",
-                "connection",
-                "show",
-                ssid,
-            ],
-        )?,
+        Os::Linux => {
+            let out = ctx.query(
+                "nmcli",
+                &[
+                    "-s",
+                    "-t",
+                    // Else nmcli puts a backslash before each `:` and `\`.
+                    "-e",
+                    "no",
+                    "-f",
+                    "802-11-wireless,802-11-wireless-security",
+                    "connection",
+                    "show",
+                    ssid,
+                ],
+            )?;
+            if !out.success() {
+                bail!("could not read the password of {ssid}: {}", out.reason());
+            }
+            let value = |key: &str| nmcli_value(&out.stdout, key);
+            if value("802-11-wireless.ssid").is_none() {
+                bail!("{ssid} is not a Wi-Fi network");
+            }
+            // An open network has no security part at all.
+            return match value("802-11-wireless-security.key-mgmt") {
+                None => Ok(None),
+                Some(kind) => match value("802-11-wireless-security.psk") {
+                    Some(p) => Ok(Some(p)),
+                    None => bail!(
+                        "{ssid} has the security {kind}, and NetworkManager gave no password. Reading it can need sudo"
+                    ),
+                },
+            };
+        }
         Os::Windows => {
             let name = format!("name={ssid}");
             let out = ctx.query("netsh", &["wlan", "show", "profile", &name, "key=clear"])?;
             if !out.success() {
                 bail!("Windows has no saved network named {ssid}");
             }
-            return Ok(field(&out.stdout, "Key Content"));
+            if let Some(p) = field(&out.stdout, "Key Content") {
+                return Ok(Some(p));
+            }
+            let says = |label: &str, value: &str| {
+                field(&out.stdout, label).is_some_and(|v| v.trim() == value)
+            };
+            if says("Authentication", "Open") && says("Security key", "Absent") {
+                return Ok(None);
+            }
+            bail!(
+                "odd found no password of {ssid} in the answer of Windows. odd reads the answer in English only. See it with: netsh wlan show profile name=\"{ssid}\" key=clear"
+            );
         }
     };
     if !out.success() {
@@ -172,7 +205,18 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
     }
     // Only the line end is not a part of the password.
     let p = out.stdout.lines().next().unwrap_or_default().to_owned();
-    Ok((!p.is_empty()).then_some(p))
+    if p.is_empty() {
+        bail!("the keychain has an empty password for {ssid}");
+    }
+    Ok(Some(p))
+}
+
+/// The value of a line `<key>:<value>` of `nmcli -t`. None when it is empty.
+fn nmcli_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -190,6 +234,57 @@ mod tests {
             .map(Into::into)
             .collect();
         dispatch(argv, &mut t.ctx(), &[&WifiPass])
+    }
+
+    /// The answer of nmcli for a saved network with a WPA password.
+    fn saved(ssid: &str, psk: &str) -> Output {
+        Output::ok(&format!(
+            "802-11-wireless.ssid:{ssid}\n802-11-wireless.mode:infrastructure\n802-11-wireless-security.key-mgmt:wpa-psk\n802-11-wireless-security.psk:{psk}\n802-11-wireless-security.psk-flags:0\n"
+        ))
+    }
+
+    #[test]
+    fn a_password_that_odd_cannot_read_is_not_an_open_network() {
+        let netsh = |text: &str| (Os::Windows, "netsh", Output::ok(text));
+        for (os, program, answer) in [
+            (Os::Linux, "nmcli", saved("Home", "")),
+            (
+                Os::Linux,
+                "nmcli",
+                Output::ok(
+                    "802-11-wireless.ssid:Home\n802-11-wireless-security.key-mgmt:wpa-eap\n",
+                ),
+            ),
+            netsh(
+                "    Authentifizierung      : WPA2-Personal\r\n    Schl\u{fc}sselinhalt       : x\r\n",
+            ),
+            netsh(
+                "    Authentication         : WPA2-Enterprise\r\n    Security key           : Absent\r\n",
+            ),
+            netsh("    Authentication         : Open\r\n    Security key           : Present\r\n"),
+        ] {
+            let mut t = TestCtx::new(os);
+            t.runner.answer(program, &[], answer.clone());
+            assert_eq!(odd(&mut t, &["Home", "--qr"]), Exit::Failed, "{answer:?}");
+            assert!(!t.output().contains("open network"), "{}", t.output());
+        }
+    }
+
+    #[test]
+    fn an_open_network_has_no_password() {
+        for (os, program, answer) in [
+            (Os::Linux, "nmcli", "802-11-wireless.ssid:Home\n"),
+            (
+                Os::Windows,
+                "netsh",
+                "    Authentication         : Open\r\n    Security key           : Absent\r\n",
+            ),
+        ] {
+            let mut t = TestCtx::new(os);
+            t.runner.answer(program, &[], Output::ok(answer));
+            assert_eq!(odd(&mut t, &["Home"]), Exit::Done);
+            assert!(t.output().contains("open network"), "{}", t.output());
+        }
     }
 
     #[test]
@@ -251,7 +346,7 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.runner
             .answer("nmcli", &["-t"], Output::ok("no:Other\nyes:Home\n"));
-        t.runner.answer("nmcli", &["-s"], Output::ok("hunter2\n"));
+        t.runner.answer("nmcli", &["-s"], saved("Home", "hunter2"));
         assert_eq!(odd(&mut t, &[]), Exit::Done);
         assert!(t.output().contains("hunter2"));
     }
@@ -261,7 +356,7 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.runner
             .answer("nmcli", &["-t"], Output::ok("yes:a:b\\c\n"));
-        t.runner.answer("nmcli", &["-s"], Output::ok("d:e\\f\n"));
+        t.runner.answer("nmcli", &["-s"], saved("a:b\\c", "d:e\\f"));
         assert_eq!(odd(&mut t, &[]), Exit::Done);
         for call in t.runner.calls() {
             assert!(call.windows(2).any(|w| w == ["-e", "no"]), "{call:?}");
@@ -311,7 +406,7 @@ mod tests {
     #[test]
     fn a_named_network_skips_the_lookup() {
         let mut t = TestCtx::new(Os::Linux);
-        t.runner.answer("nmcli", &["-s"], Output::ok("pw\n"));
+        t.runner.answer("nmcli", &["-s"], saved("Cafe", "pw"));
         assert_eq!(odd(&mut t, &["Cafe"]), Exit::Done);
         assert!(
             !t.runner
@@ -332,7 +427,7 @@ mod tests {
     #[test]
     fn qr_prints_a_code() {
         let mut t = TestCtx::new(Os::Linux);
-        t.runner.answer("nmcli", &["-s"], Output::ok("pw\n"));
+        t.runner.answer("nmcli", &["-s"], saved("Cafe", "pw"));
         odd(&mut t, &["Cafe", "--qr"]);
         assert!(t.output().contains('\u{2588}'), "{}", t.output());
     }
