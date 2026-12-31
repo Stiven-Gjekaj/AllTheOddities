@@ -921,6 +921,31 @@ mod tests {
     }
 
     #[test]
+    fn a_step_for_a_new_file_refuses_a_file_that_is_there() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"mine\n");
+        let step = Undo::RestoreFile {
+            path,
+            before: None,
+            after_sha256: sha256_hex(b"new"),
+        };
+        assert!(record(&mut t.ctx(), "x", step).is_err());
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_steps_that_undo_skips_keep_their_order() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("a", &[], Output::fail(1, "no"));
+        let all = [run("a", "1"), run("a", "2")];
+        for step in &all {
+            record(&mut t.ctx(), "x", step.clone()).unwrap();
+        }
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(steps(&t.ctx(), "x").unwrap(), all);
+    }
+
+    #[test]
     fn undo_of_a_block_in_a_file_that_is_not_utf8_is_skipped() {
         let mut t = TestCtx::new(Os::Linux);
         let path = file(&t, b"mine\n");
