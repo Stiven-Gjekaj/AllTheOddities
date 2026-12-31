@@ -350,6 +350,8 @@ mod tests {
         assert!(snapshot_path(&t.ctx()).exists());
     }
 
+    // Windows has no sudo, and the lock makes the folder there first.
+    #[cfg(unix)]
     #[test]
     fn under_sudo_the_snapshot_belongs_to_the_person() {
         let mut t = TestCtx::new(Os::MacOs);

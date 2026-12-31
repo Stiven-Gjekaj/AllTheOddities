@@ -23,7 +23,9 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     }
     let key = full_path(super::key_path(m, ctx), ctx.host.os)?;
     let os = ctx.host.os;
-    let identity = identity(&key, os)?;
+    // A test for another system on Windows still has paths of Windows.
+    let paths = if cfg!(windows) { Os::Windows } else { os };
+    let identity = identity(&key, paths)?;
     let ssh_dir = ctx.home.join(".ssh");
 
     // 1. The directory. SSH refuses a directory that others can write to.

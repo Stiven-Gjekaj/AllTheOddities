@@ -429,7 +429,7 @@ mod tests {
     fn a_key_that_was_there_gets_the_mode_that_the_server_wants() {
         for user in ["you", ""] {
             let mut t = ssh_host();
-            let path = t.home().join(".ssh/authorized_keys");
+            let path = t.home().join(".ssh").join("authorized_keys");
             put(&path, b"ssh-ed25519 AAAA1\n");
             t.ask.push(user);
             assert_eq!(odd(&mut t, &["--in"]), Exit::Done);

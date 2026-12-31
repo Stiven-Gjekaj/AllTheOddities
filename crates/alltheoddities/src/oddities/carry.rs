@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn a_damaged_archive_does_not_block_the_good_ones() {
         let mut t = host();
-        let bad = t.state_dir().join("carry/odd-carry.tar");
+        let bad = t.state_dir().join("carry").join(TAR);
         let args = ["-xf", &bad.to_string_lossy()];
         t.runner.answer("tar", &args, Output::fail(1, "truncated"));
         came(&t, TAR, ".zshrc=cut");
@@ -902,7 +902,7 @@ mod tests {
         let mut t = host();
         came(&t, "holiday.jpg", "jpg");
         odd(&mut t, &["receive"]);
-        let photo = t.state_dir().join("carry/holiday.jpg");
+        let photo = t.state_dir().join("carry").join("holiday.jpg");
         assert!(photo.exists());
         let out = t.output();
         assert!(out.contains(&*photo.to_string_lossy()), "{out}");

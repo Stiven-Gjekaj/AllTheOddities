@@ -690,6 +690,8 @@ mod tests {
         );
     }
 
+    // Windows has no sudo, and the lock makes the folder there first.
+    #[cfg(unix)]
     #[test]
     fn under_sudo_each_new_folder_goes_to_the_person() {
         let mut t = host(Os::MacOs);
