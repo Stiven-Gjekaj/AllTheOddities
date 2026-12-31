@@ -145,6 +145,14 @@ pub fn add(ctx: &mut Ctx<'_>, user: &str, keys: &[String]) -> Result<usize> {
     ctx.say(&format!(
         "{added} key(s) of {user} may log in. The file has {count} key(s)."
     ));
+    if ctx.host.os == Os::Windows && ctx.is_admin {
+        let name = ctx.env.get("USERNAME").cloned();
+        ctx.say(&format!(
+            "The keys are for administrators, such as {}. An account that is not an \
+             administrator needs its key in its own .ssh\\authorized_keys.",
+            name.unwrap_or_else(|| "you".into())
+        ));
+    }
     Ok(count)
 }
 
@@ -314,6 +322,15 @@ mod tests {
             authorized_keys_path(&t.ctx()),
             t.home().join(".ssh").join("authorized_keys")
         );
+    }
+
+    #[test]
+    fn windows_says_which_accounts_the_keys_are_for() {
+        let mut t = host(Os::Windows);
+        t.env.insert("USERNAME".into(), "boss".into());
+        add_from_github(&mut t.ctx(), "you").unwrap();
+        let out = t.output();
+        assert!(out.contains("administrators, such as boss"), "{out}");
     }
 
     #[test]
