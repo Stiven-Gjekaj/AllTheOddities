@@ -210,7 +210,8 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
             .iter()
             .any(|e| e.profile.eq_ignore_ascii_case(profile))
     };
-    // An older odd could give one file to two folders.
+    // An older odd could give one file to two folders. A file that no folder
+    // uses belongs to the person.
     let profile = match own.filter(|p| !used(p)) {
         Some(profile) => PathBuf::from(profile),
         None => (1..)
@@ -219,7 +220,7 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
                 _ => format!(".gitconfig-{safe}-{n}"),
             })
             .map(|file| ctx.home.join(file))
-            .find(|p| !used(&slashes(p)))
+            .find(|p| !used(&slashes(p)) && p.symlink_metadata().is_err())
             .context("no free name for the file of this folder")?,
     };
 
@@ -456,6 +457,18 @@ mod tests {
         std::fs::write(t.home().join(".gitconfig"), text).unwrap();
         add_code(&mut t, "office", "code", "office@x");
         check_code(&mut t, "code", "code");
+    }
+
+    #[test]
+    fn add_keeps_a_profile_file_that_the_person_wrote() {
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(t.home().join(".gitconfig-code"), "mine\n").unwrap();
+        add_code(&mut t, "office", "code", "office@x");
+        assert_eq!(read(&t, ".gitconfig-code"), "mine\n");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(read(&t, ".gitconfig-code"), "mine\n");
+        assert!(!t.home().join(".gitconfig-code-2").exists());
     }
 
     #[test]
