@@ -251,13 +251,24 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     let files_dir = staging.join("files");
     ctx.make_dir(&staging)?;
     let staging_s = staging.to_string_lossy().into_owned();
-    ctx.say("Waiting for the files. Run odd carry send on the other computer.");
-    if ctx.interactive(
-        &cli,
-        &["file", "get", "--wait", "--conflict=rename", &staging_s],
-    )? != 0
-    {
-        bail!("Taildrop could not receive the files");
+    // The files that the person saw in the list wait here. So take a newer
+    // archive if there is one, and do not wait for it.
+    if apply && (files_dir.exists() || !archives(&staging).is_empty()) {
+        let get = ["file", "get", "--conflict=rename", &staging_s];
+        let out = ctx.change(&cli, &get)?;
+        if !out.success() {
+            let why = out.reason();
+            ctx.say(&format!("odd could not look for newer files: {why}"));
+        }
+    } else {
+        ctx.say("Waiting for the files. Run odd carry send on the other computer.");
+        if ctx.interactive(
+            &cli,
+            &["file", "get", "--wait", "--conflict=rename", &staging_s],
+        )? != 0
+        {
+            bail!("Taildrop could not receive the files");
+        }
     }
     let _lock = (!ctx.dry_run).then(|| state::lock(ctx));
     let tars = archives(&staging);
@@ -621,5 +632,26 @@ mod tests {
         assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
         assert_eq!(text(t.home().join(".zshrc")), "n (10)\n");
         assert!(!t.state_dir().join("carry/files").exists());
+    }
+
+    #[test]
+    fn apply_after_a_receive_does_not_wait_again() {
+        let mut t = host();
+        let waits = |t: &TestCtx| {
+            let calls = t.runner.calls();
+            calls
+                .iter()
+                .filter(|c| c.contains(&"--wait".into()))
+                .count()
+        };
+        came(&t, TAR, ".zshrc=new");
+        odd(&mut t, &["receive"]);
+        assert_eq!(waits(&t), 1);
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+        assert_eq!(waits(&t), 1);
+        assert_eq!(text(t.home().join(".zshrc")), "new\n");
+        // Nothing is left, so the next one waits for new files.
+        odd(&mut t, &["receive", "--apply"]);
+        assert_eq!(waits(&t), 2);
     }
 }
