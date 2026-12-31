@@ -132,15 +132,27 @@ pub fn systemd_line(args: &[String]) -> String {
 }
 
 /// A command line of Windows: an argument with a space or a quote goes in
-/// double quotes, with each quote as `\"`.
+/// double quotes, with each quote as `\"`. Windows reads `\\` as one backslash
+/// only before a quote, so each backslash there is doubled.
 pub fn windows_line(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.is_empty() || a.contains([' ', '\t', '"']) {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                a.clone()
+    let quoted = |a: &str| {
+        let mut line = String::from("\"");
+        let mut slashes = 0;
+        for c in a.chars() {
+            if c == '"' {
+                line.push_str(&"\\".repeat(slashes + 1));
             }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+            line.push(c);
+        }
+        line.push_str(&"\\".repeat(slashes));
+        line.push('"');
+        line
+    };
+    args.iter()
+        .map(|a| match a.is_empty() || a.contains([' ', '\t', '"']) {
+            true => quoted(a),
+            false => a.clone(),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -462,5 +474,13 @@ mod tests {
         odd(&mut t, &["remove", "x", "--dry-run"]);
         assert!(!t.output().contains("at each login."), "{}", t.output());
         assert!(!t.output().contains("no longer"), "{}", t.output());
+    }
+
+    #[test]
+    fn windows_doubles_a_backslash_only_before_a_quote() {
+        let line = |a: &str| windows_line(&[a.into()]);
+        assert_eq!(line(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(line(r#"say \"hi""#), r#""say \\\"hi\"""#);
+        assert_eq!(line(r"C:\dir\"), r"C:\dir\");
     }
 }
