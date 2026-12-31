@@ -145,7 +145,9 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     }
     let target = format!("{computer}:");
     let out = ctx.change(&cli, &["file", "cp", &tar_s, &target]);
-    let _ = std::fs::remove_file(&tar);
+    if tar.exists() {
+        ctx.remove_file(&tar)?;
+    }
     let out = out?;
     if !out.success() {
         bail!("Taildrop could not send to {computer}: {}", out.reason());
@@ -210,7 +212,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
         if !out.success() {
             bail!("tar could not unpack {t}: {}", out.reason());
         }
-        let _ = std::fs::remove_file(&tar);
+        ctx.remove_file(&tar)?;
     }
     ctx.give_to_person(&staging);
     let mut rels = Vec::new();
@@ -432,5 +434,18 @@ mod tests {
         assert!(super::Carry.locks_later());
         odd(&mut t, &["send", "laptop"]);
         assert!(!t.output().contains("waits for it"), "{}", t.output());
+    }
+
+    #[test]
+    fn a_dry_run_keeps_each_archive() {
+        let mut t = host();
+        received(&t);
+        let old = t.state_dir().join("carry-out/odd-carry.tar");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "tar").unwrap();
+        odd(&mut t, &["receive", "--dry-run"]);
+        odd(&mut t, &["send", "laptop", "--dry-run"]);
+        assert!(t.state_dir().join("carry/odd-carry.tar").exists());
+        assert!(old.exists());
     }
 }
