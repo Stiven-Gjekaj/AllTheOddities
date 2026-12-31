@@ -35,6 +35,17 @@ pub enum Undo {
         before: Option<String>,
         after_sha256: String,
     },
+    /// Runs a host command that puts back a value. `query` is the command that
+    /// reads the value, and the checksums are of its answers. Undo skips a value
+    /// that changed again after `odd` set it. [`change_value`] records it.
+    SetValue {
+        program: String,
+        args: Vec<String>,
+        query: Vec<String>,
+        before_sha256: String,
+        /// None when `odd` stopped before the end of the change.
+        after_sha256: Option<String>,
+    },
     /// Runs a host command.
     Run { program: String, args: Vec<String> },
     /// Calls `Oddity::undo_call` of the oddity that recorded it.
@@ -51,7 +62,9 @@ impl Undo {
                 path, before: None, ..
             } => format!("delete {}", path.display()),
             Undo::RestoreFile { path, .. } => format!("put back {}", path.display()),
-            Undo::Run { program, args } => format!("run {program} {}", args.join(" ")),
+            Undo::Run { program, args } | Undo::SetValue { program, args, .. } => {
+                format!("run {program} {}", args.join(" "))
+            }
             Undo::Call { action, arg } => format!("{action} {arg}"),
         }
     }
@@ -136,7 +149,7 @@ pub fn undo_needs_admin(ctx: &Ctx<'_>, oddity: &str) -> Result<bool> {
         || file.steps.iter().any(|step| match step {
             Undo::RemoveBlock { path, .. } => lacks_rights(path, false),
             Undo::RestoreFile { path, before, .. } => lacks_rights(path, before.is_none()),
-            Undo::Run { .. } | Undo::Call { .. } => false,
+            Undo::SetValue { .. } | Undo::Run { .. } | Undo::Call { .. } => false,
         }))
 }
 
@@ -273,6 +286,76 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     save(ctx, &path, &file)
 }
 
+/// The checksum of the answer of a command that reads a value. An error is an
+/// answer too: a value that does not exist gives one.
+fn answer(ctx: &Ctx<'_>, query: &[String]) -> Result<String> {
+    let args: Vec<&str> = query.iter().skip(1).map(String::as_str).collect();
+    let program = query.first().map(String::as_str).unwrap_or_default();
+    let out = ctx.query(program, &args)?;
+    Ok(sha256_hex(
+        format!("{} {}", out.status, out.stdout.trim()).as_bytes(),
+    ))
+}
+
+/// Changes a value of the host that a command reads and a command sets, and
+/// records how to put it back. `query` is the command that reads the value,
+/// `undo` is the program and its arguments that set the old value, and
+/// `change` makes the change. Undo then keeps a value that the person set
+/// later. Prefer it to an [`Undo::Run`] step.
+pub fn change_value(
+    ctx: &mut Ctx<'_>,
+    oddity: &str,
+    query: &[&str],
+    undo: (&str, Vec<String>),
+    change: &mut dyn FnMut(&mut Ctx<'_>) -> Result<()>,
+) -> Result<()> {
+    if ctx.dry_run {
+        return change(ctx);
+    }
+    let query: Vec<String> = query.iter().map(|q| (*q).to_owned()).collect();
+    let before = answer(ctx, &query)?;
+    let path = path_of(ctx, oddity);
+    let mut file = load(&path, oddity)?;
+    match newest(&mut file, &query) {
+        // A second change joins the first one. A value of the person between
+        // the two has a step of its own.
+        Some(after) if after.as_ref() == Some(&before) => {
+            *after = None;
+            file.admin |= ctx.system_change;
+            save(ctx, &path, &file)?;
+        }
+        _ => {
+            let step = Undo::SetValue {
+                program: undo.0.to_owned(),
+                args: undo.1,
+                query: query.clone(),
+                before_sha256: before,
+                after_sha256: None,
+            };
+            record(ctx, oddity, step)?;
+        }
+    }
+    change(ctx)?;
+    let now = answer(ctx, &query)?;
+    let mut file = load(&path, oddity)?;
+    if let Some(after) = newest(&mut file, &query) {
+        *after = Some(now);
+    }
+    save(ctx, &path, &file)
+}
+
+/// The checksum after the change, in the newest step for a value.
+fn newest<'a>(file: &'a mut File, value: &[String]) -> Option<&'a mut Option<String>> {
+    file.steps.iter_mut().rev().find_map(|s| match s {
+        Undo::SetValue {
+            query,
+            after_sha256,
+            ..
+        } if query == value => Some(after_sha256),
+        _ => None,
+    })
+}
+
 /// Puts `body` in the managed block `name` of a file, and records how to
 /// revert it: undo removes only the block, and deletes a file that `odd` made
 /// when nothing else is in it. Gives true when the file changed.
@@ -349,6 +432,15 @@ pub fn undo_with(
     Ok(report)
 }
 
+fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[String]) -> Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = ctx.change(program, &args)?;
+    if !out.success() && !crate::winreg::is_gone(ctx, program, &args) {
+        bail!("it failed: {}", out.reason());
+    }
+    Ok(())
+}
+
 fn undo_one(
     ctx: &mut Ctx<'_>,
     step: &Undo,
@@ -403,14 +495,23 @@ fn undo_one(
                 None => ctx.remove_file(path),
             }
         }
-        Undo::Run { program, args } => {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = ctx.change(program, &args)?;
-            if !out.success() && !crate::winreg::is_gone(ctx, program, &args) {
-                bail!("it failed: {}", out.reason());
+        Undo::SetValue {
+            program,
+            args,
+            query,
+            before_sha256: before,
+            after_sha256: after,
+        } => {
+            let now = answer(ctx, query)?;
+            if now == *before && after.as_ref() != Some(before) {
+                return Ok(());
             }
-            Ok(())
+            if now != *before && after.as_ref().is_some_and(|after| now != *after) {
+                bail!("the value changed after odd set it, so odd keeps it");
+            }
+            undo_run(ctx, program, args)
         }
+        Undo::Run { program, args } => undo_run(ctx, program, args),
         Undo::Call { action, arg } => call(action, arg, ctx),
     }
 }
@@ -915,5 +1016,111 @@ mod tests {
         record(&mut t.ctx(), "x", run("a", "1")).unwrap();
         let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&dir), mode(&path)), (0o700, 0o600));
+    }
+
+    /// A setting of the host, read with `get` and changed with `set <value>`.
+    fn host_says(t: &TestCtx, value: &str) {
+        t.runner.answer("get", &[], Output::ok(value));
+    }
+
+    /// Sets the value as an oddity does. The setting was `old`.
+    fn set_value(t: &mut TestCtx, old: &str, new: &str) {
+        host_says(t, old);
+        t.runner.answer("set", &[], Output::ok(""));
+        t.runner.answer_once("get", &[], Output::ok(old));
+        t.runner.answer("get", &[], Output::ok(new));
+        let undo = ("set", vec![old.to_owned()]);
+        change_value(&mut t.ctx(), "x", &["get"], undo, &mut |ctx| {
+            ctx.change("set", &[new]).map(|_| ())
+        })
+        .unwrap();
+    }
+
+    /// Runs undo. Gives the last `set`, and the number of skipped steps.
+    fn undo_value(t: &mut TestCtx) -> (Vec<String>, usize) {
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        let mut calls = t.runner.calls();
+        calls.retain(|c| c[0] == "set");
+        (calls.pop().unwrap(), report.skipped.len())
+    }
+
+    #[test]
+    fn undo_puts_back_a_value_of_odd() {
+        let mut t = TestCtx::new(Os::Linux);
+        set_value(&mut t, "a", "b");
+        assert_eq!(undo_value(&mut t), (vec!["set".into(), "a".into()], 0));
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn undo_keeps_a_value_that_the_person_set_later() {
+        let mut t = TestCtx::new(Os::Linux);
+        set_value(&mut t, "a", "b");
+        host_says(&t, "mine");
+        assert_eq!(undo_value(&mut t), (vec!["set".into(), "b".into()], 1));
+    }
+
+    #[test]
+    fn undo_of_a_value_that_is_back_already_is_done() {
+        let mut t = TestCtx::new(Os::Linux);
+        set_value(&mut t, "a", "b");
+        host_says(&t, "a");
+        assert_eq!(undo_value(&mut t), (vec!["set".into(), "b".into()], 0));
+    }
+
+    #[test]
+    fn two_changes_of_a_value_go_back_to_the_first() {
+        let mut t = TestCtx::new(Os::Linux);
+        set_value(&mut t, "a", "b");
+        set_value(&mut t, "b", "c");
+        assert_eq!(steps(&t.ctx(), "x").unwrap().len(), 1);
+        assert_eq!(undo_value(&mut t), (vec!["set".into(), "a".into()], 0));
+    }
+
+    #[test]
+    fn a_value_of_the_person_between_two_changes_comes_back() {
+        let mut t = TestCtx::new(Os::Linux);
+        set_value(&mut t, "a", "b");
+        set_value(&mut t, "mine", "c");
+        let (last, skipped) = undo_value(&mut t);
+        // The fake still says "c", so undo cannot see its own first step.
+        assert_eq!((last, skipped), (vec!["set".into(), "mine".into()], 1));
+    }
+
+    #[test]
+    fn a_change_of_a_value_that_fails_needs_no_undo() {
+        let mut t = TestCtx::new(Os::Linux);
+        host_says(&t, "a");
+        let undo_step = ("set", vec!["a".to_owned()]);
+        let mut fail = |_: &mut Ctx<'_>| bail!("no");
+        change_value(&mut t.ctx(), "x", &["get"], undo_step, &mut fail).unwrap_err();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty());
+        assert!(t.runner.calls().iter().all(|c| c[0] == "get"));
+    }
+
+    #[test]
+    fn a_dry_run_of_a_value_records_nothing() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.dry_run = true;
+        let undo_step = ("set", vec!["a".to_owned()]);
+        change_value(&mut t.ctx(), "x", &["get"], undo_step, &mut |ctx| {
+            ctx.change("set", &["b"]).map(|_| ())
+        })
+        .unwrap();
+        assert!(t.output().contains("would run: set b"), "{}", t.output());
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_change_that_fails_still_goes_back_to_the_first_value() {
+        let mut t = TestCtx::new(Os::Linux);
+        set_value(&mut t, "a", "b");
+        let undo_step = ("set", vec!["b".to_owned()]);
+        let mut fail = |_: &mut Ctx<'_>| bail!("no");
+        change_value(&mut t.ctx(), "x", &["get"], undo_step, &mut fail).unwrap_err();
+        // The command failed, but it changed the value before it did.
+        host_says(&t, "half");
+        assert_eq!(undo_value(&mut t), (vec!["set".into(), "a".into()], 0));
     }
 }
