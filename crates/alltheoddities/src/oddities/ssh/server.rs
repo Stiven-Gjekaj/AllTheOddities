@@ -249,6 +249,24 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Makes the SSH server read its config again in undo. A server that is off
+/// stays off, and reads the config when it starts. macOS starts a server for
+/// each connection, so there each new one reads the config.
+pub fn reload(ctx: &mut Ctx<'_>) -> Result<()> {
+    let runs = match ctx.host.os {
+        Os::MacOs => false,
+        Os::Linux => {
+            let unit = unit(ctx).unwrap_or("sshd");
+            ctx.query("systemctl", &["is-active", unit])?.success()
+        }
+        Os::Windows => ctx
+            .query("sc", &["query", "sshd"])?
+            .stdout
+            .contains("RUNNING"),
+    };
+    if runs { restart(ctx) } else { Ok(()) }
+}
+
 /// Restarts the SSH server, so it reads its config again.
 pub fn restart(ctx: &mut Ctx<'_>) -> Result<()> {
     match ctx.host.os {

@@ -122,6 +122,9 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         }
     }
     // Recorded after the check, so a config that odd put back leaves no step.
+    // Undo runs the newest step first: the config, the server, and then the
+    // keys. So the server takes a password again before the keys go.
+    state::record(ctx, NAME, state::reload_ssh())?;
     let step = Undo::RestoreFile {
         path,
         before,

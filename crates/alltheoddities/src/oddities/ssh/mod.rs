@@ -12,14 +12,14 @@ pub mod tailscale;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
 use crate::oddity::Oddity;
-use crate::state::Undo;
+use crate::state::{self, Undo};
 
 pub const NAME: &str = "ssh";
 
@@ -189,8 +189,19 @@ impl Oddity for Ssh {
     }
     fn keep_step(&self, step: &Undo, skipped: &[Undo]) -> Option<String> {
         let changes = |step: &Undo, name: &str| matches!(step, Undo::RestoreFile { path, .. } if path.to_string_lossy().contains(name));
-        (changes(step, "authorized_keys") && skipped.iter().any(|s| changes(s, "sshd_config")))
+        let reload = state::reload_ssh();
+        let config = skipped.iter().any(|s| changes(s, "sshd_config"));
+        if *step == reload {
+            return config.then(|| "the config of the SSH server is not back yet".to_owned());
+        }
+        (changes(step, "authorized_keys") && (config || skipped.contains(&reload)))
             .then(|| "the SSH server takes no password yet, so odd keeps the keys".to_owned())
+    }
+    fn undo_call(&self, action: &str, _arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        match action {
+            state::RELOAD => server::reload(ctx),
+            _ => bail!("odd {NAME} has no undo step named {action}"),
+        }
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         let parts = match Parts::from_flags(m) {
@@ -495,6 +506,84 @@ mod tests {
         std::fs::write(&drop_in, "odd").unwrap();
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!keys.exists() && !drop_in.exists());
+    }
+
+    /// Makes the server take keys only, and gives the file of the keys.
+    fn keys_only_host() -> (TestCtx, std::path::PathBuf) {
+        let mut t = ssh_host();
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Done, "{}", t.output());
+        let keys = t.home().join(".ssh/authorized_keys");
+        assert!(passwords_off(&t) && keys.exists());
+        t.out.clear();
+        (t, keys)
+    }
+
+    fn restarts(t: &TestCtx) -> usize {
+        let calls = t.runner.calls();
+        calls.iter().filter(|c| c[1] == "restart").count()
+    }
+
+    #[test]
+    fn undo_restarts_the_server_before_the_keys_go() {
+        let (mut t, keys) = keys_only_host();
+        let before = restarts(&t);
+        t.runner
+            .answer_once("systemctl", &["restart"], Output::fail(1, "no bus"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(restarts(&t), before + 1);
+        assert!(!passwords_off(&t));
+        assert!(keys.exists(), "the server still takes no password");
+
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before + 2);
+        assert!(!keys.exists());
+    }
+
+    #[test]
+    fn undo_keeps_the_restart_while_the_config_stays() {
+        let (mut t, keys) = keys_only_host();
+        let drop_in = t.sys("/etc/ssh/sshd_config.d/00-odd.conf");
+        let text = std::fs::read(&drop_in).unwrap();
+        std::fs::write(&drop_in, "more").unwrap();
+        let before = restarts(&t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(restarts(&t), before);
+        std::fs::write(&drop_in, text).unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before + 1);
+        assert!(!keys.exists() && !drop_in.exists());
+    }
+
+    #[test]
+    fn undo_does_not_start_a_server_that_is_off() {
+        let (mut t, keys) = keys_only_host();
+        t.runner
+            .answer("systemctl", &["is-active"], Output::fail(3, "inactive"));
+        let before = restarts(&t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before);
+        assert!(!keys.exists());
+    }
+
+    #[test]
+    fn undo_of_an_old_record_restarts_the_server_too() {
+        let (mut t, keys) = keys_only_host();
+        // The record of version 2026.12.1 has no step for the server.
+        let path = t.state_dir().join("ssh.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&text).unwrap();
+        record["steps"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["kind"] == "restore-file");
+        record.as_object_mut().unwrap().remove("admin");
+        assert_eq!(record["steps"].as_array().unwrap().len(), 2);
+        std::fs::write(&path, record.to_string()).unwrap();
+        let before = restarts(&t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before + 1);
+        assert!(!keys.exists() && !passwords_off(&t) && !path.exists());
     }
 
     #[test]
