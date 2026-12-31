@@ -67,6 +67,32 @@ try {
     if ($Odd -and $out -notmatch 'odd \d{4}\.\d+\.\d+ \(') { Fail "odd did not print its version: $out" }
     if (Test-Path (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd') 'odd.exe')) { Fail 'run once installed odd' }
 
+    # a_new_odd_that_does_not_run_keeps_the_old_one
+    # Only Windows refuses to start this file.
+    if ($Odd) {
+        $broken = Join-Path $release 'broken'
+        New-Item -ItemType Directory -Path $broken | Out-Null
+        $lines = foreach ($arch in 'x86_64', 'aarch64') {
+            $name = "odd-$arch-pc-windows-msvc.exe"
+            $path = Join-Path $broken $name
+            Set-Content -Path $path -Value 'not a program'
+            "$((Get-FileHash -Algorithm SHA256 $path).Hash.ToLower())  $name"
+        }
+        Set-Content -Path (Join-Path $broken 'SHA256SUMS') -Value ($lines -join "`n")
+        $env:LOCALAPPDATA = Join-Path $work 'local4'
+        $dir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd'
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Set-Content -Path (Join-Path $dir 'odd.exe') -Value 'old'
+        $good = $env:ODD_BASE_URL
+        $env:ODD_BASE_URL = "$good/broken"
+        $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1) -join "`n"
+        $env:ODD_BASE_URL = $good
+        if ($LASTEXITCODE -eq 0) { Fail 'a broken odd exited 0' }
+        if ($out -notmatch 'does not run on this computer') { Fail "no message for a broken odd: $out" }
+        if ((Get-Content (Join-Path $dir 'odd.exe')) -ne 'old') { Fail 'a broken odd replaced the old one' }
+        if (Test-Path (Join-Path $dir 'odd.new.exe')) { Fail 'a broken odd stays' }
+    }
+
     # a_bad_checksum_installs_nothing
     # Change the first digit to another digit. A fixed '0' fails one time
     # in 16, when the real checksum starts with 0.

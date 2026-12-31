@@ -47,6 +47,7 @@ function Get-Odd([string]$dir) {
 
 $ErrorActionPreference = 'Stop'
 $code = 0
+$new = $null
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('odd-' + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
@@ -60,16 +61,31 @@ try {
         $dir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $target = Join-Path $dir 'odd.exe'
-        Move-Item -Force $exe $target
-        Write-Host "odd is in $target."
-        if (-not $env:ODD_NO_PATH) {
-            & $target path add $dir --yes
-            if ($LASTEXITCODE -ne 0) { Write-Host "Add $dir to PATH to run odd from any directory." }
+        # Try the new odd before it takes the place of the old one.
+        $new = Join-Path $dir 'odd.new.exe'
+        Copy-Item -Force $exe $new
+        $global:LASTEXITCODE = 0
+        $runs = $true
+        try { & $new --version | Out-Null } catch { $runs = $false }
+        if (Test-Path -PathType Container $target) {
+            Write-Host "$target is a folder. Move it, and run the installer again."
+            $code = 1
+        } elseif (-not $runs -or $LASTEXITCODE) {
+            Write-Host 'The new odd does not run on this computer. Nothing is installed.'
+            $code = 1
+        } else {
+            Move-Item -Force $new $target
+            Write-Host "odd is in $target."
+            if (-not $env:ODD_NO_PATH) {
+                & $target path add $dir --yes
+                if ($LASTEXITCODE -ne 0) { Write-Host "Add $dir to PATH to run odd from any directory." }
+            }
+            & $target --version
         }
-        & $target --version
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    if ($new) { Remove-Item -Force $new -ErrorAction SilentlyContinue }
 }
 
 # With irm | iex, exit would close the window of the person. So exit only
