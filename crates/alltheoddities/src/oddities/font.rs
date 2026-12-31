@@ -169,35 +169,43 @@ fn install(ctx: &mut Ctx<'_>, arg: &str, work: &Path) -> Result<()> {
     }
     let dir = fonts_dir(ctx);
     let mut added = 0;
+    // The files that Windows shows as fonts. Another program can give the
+    // value another name, so the path tells.
+    let registered: Vec<String> = match ctx.host.os {
+        Os::Windows => crate::winreg::values(ctx, FONTS_KEY)?
+            .into_iter()
+            .map(|(_, _, file)| file.to_lowercase())
+            .collect(),
+        _ => Vec::new(),
+    };
     for font in &fonts {
         let Some(name) = font.file_name() else {
             continue;
         };
         let dest = dir.join(name);
-        if dest.exists() {
+        let register = ctx.host.os == Os::Windows
+            && !registered.contains(&dest.to_string_lossy().to_lowercase());
+        if dest.exists() && !register {
             continue;
         }
-        let bytes = std::fs::read(font)?;
-        let step = Undo::RestoreFile {
-            path: dest.clone(),
-            before: None,
-            after_sha256: state::sha256_hex(&bytes),
-        };
-        state::record(ctx, NAME, step)?;
-        ctx.copy_file(font, &dest)?;
-        if ctx.host.os == Os::Windows {
+        if !dest.exists() {
+            let bytes = std::fs::read(font)?;
+            let step = Undo::RestoreFile {
+                path: dest.clone(),
+                before: None,
+                after_sha256: state::sha256_hex(&bytes),
+            };
+            state::record(ctx, NAME, step)?;
+            ctx.copy_file(font, &dest)?;
+        }
+        if register {
             let stem = font
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let value = format!("{stem} (TrueType)");
-            let before = crate::winreg::read(ctx, FONTS_KEY, &value)?;
-            state::record(
-                ctx,
-                NAME,
-                crate::winreg::undo_step(FONTS_KEY, &value, before),
-            )?;
-            crate::winreg::write(ctx, FONTS_KEY, &value, "REG_SZ", &dest.to_string_lossy())?;
+            let file = dest.to_string_lossy();
+            crate::winreg::set(ctx, NAME, FONTS_KEY, &value, "REG_SZ", &file)?;
         }
         added += 1;
     }
@@ -388,5 +396,37 @@ mod tests {
         let mut t = TestCtx::new(Os::MacOs);
         assert_eq!(odd(&mut t, &["src"]), Exit::Failed);
         assert!(t.output().contains("src has no .ttf"), "{}", t.output());
+    }
+
+    #[test]
+    fn windows_registers_a_font_after_a_failure() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.env.insert(
+            "LOCALAPPDATA".into(),
+            t.dir.path().join("local").to_string_lossy().into_owned(),
+        );
+        t.runner
+            .answer("reg", &["query"], Output::fail(1, "not found"));
+        t.runner.answer("reg", &["add"], Output::ok(""));
+        t.runner
+            .answer_once("reg", &["add"], Output::fail(1, "Access is denied."));
+        let file = t.dir.path().join("Code.ttf");
+        std::fs::write(&file, "c").unwrap();
+        let arg = file.to_string_lossy().into_owned();
+        let adds = |t: &TestCtx| t.runner.calls().iter().filter(|c| c[1] == "add").count();
+        assert_eq!(odd(&mut t, &[&arg]), Exit::Failed);
+        assert_eq!(odd(&mut t, &[&arg]), Exit::Done);
+        assert_eq!(adds(&t), 2);
+
+        // Now the value is there, with the name of another program.
+        let dest = fonts_dir(&t.ctx()).join("Code.ttf");
+        let line = format!(
+            "\r\n{FONTS_KEY}\r\n    Code Regular (TrueType)    REG_SZ    {}\r\n",
+            dest.display()
+        );
+        t.runner
+            .answer("reg", &["query", FONTS_KEY], Output::ok(&line));
+        assert_eq!(odd(&mut t, &[&arg]), Exit::Done);
+        assert_eq!(adds(&t), 2);
     }
 }
