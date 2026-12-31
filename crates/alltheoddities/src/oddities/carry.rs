@@ -59,10 +59,7 @@ impl Oddity for Carry {
                 send(ctx, &computer, &files)?;
                 Ok(Exit::Done)
             }
-            Some(("receive", a)) => {
-                receive(ctx, a.get_flag("apply"))?;
-                Ok(Exit::Done)
-            }
+            Some(("receive", a)) => receive(ctx, a.get_flag("apply")),
             _ => {
                 ctx.say("Give a command: odd carry send <computer> [files], or odd carry receive.");
                 Ok(Exit::Usage)
@@ -177,7 +174,7 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
+fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     let cli = tailscale(ctx)?;
     let staging = ctx.state_dir.join("carry");
     let files_dir = staging.join("files");
@@ -220,7 +217,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
     rels.sort();
     if rels.is_empty() {
         ctx.say("No file came.");
-        return Ok(());
+        return Ok(Exit::Done);
     }
     ctx.say(&format!("The files are in {}:", files_dir.display()));
     for r in &rels {
@@ -228,32 +225,46 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
     }
     if !apply {
         ctx.say("Run odd carry receive --apply to copy them into your home directory.");
+        return Ok(Exit::Done);
+    }
+    let home = ctx.home.clone();
+    let mut kept = Vec::new();
+    for r in &rels {
+        if let Err(why) = apply_file(ctx, &files_dir.join(r), &home.join(r)) {
+            kept.push(format!("{}: {why:#}", r.display()));
+        }
+    }
+    if kept.is_empty() {
+        ctx.done("The files are in your home directory. odd carry --undo puts back the old ones.");
+        return Ok(Exit::Done);
+    }
+    ctx.say("odd did not copy these files:");
+    for line in &kept {
+        ctx.say(&format!("  {line}"));
+    }
+    Ok(Exit::Failed)
+}
+
+/// Copies one file that came into the home directory. An error is the reason
+/// why the old file stays.
+fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path) -> Result<()> {
+    if from.is_symlink() {
+        bail!("it is a link, and its text did not come");
+    }
+    let Ok(text) = std::fs::read_to_string(from) else {
+        bail!("it is not UTF-8 text");
+    };
+    let before = state::read_text(to)?;
+    if before.as_ref() == Some(&text) {
         return Ok(());
     }
-    for r in &rels {
-        let from = files_dir.join(r);
-        let to = ctx.home.join(r);
-        let Ok(text) = std::fs::read_to_string(&from) else {
-            ctx.say(&format!(
-                "{} is not text, so odd does not copy it.",
-                r.display()
-            ));
-            continue;
-        };
-        let before = std::fs::read_to_string(&to).ok();
-        if before.as_deref() == Some(text.as_str()) {
-            continue;
-        }
-        let step = Undo::RestoreFile {
-            path: to.clone(),
-            before,
-            after_sha256: state::sha256_hex(text.as_bytes()),
-        };
-        state::record(ctx, NAME, step)?;
-        ctx.write_file(&to, &text)?;
-    }
-    ctx.done("The files are in your home directory. odd carry --undo puts back the old ones.");
-    Ok(())
+    let step = Undo::RestoreFile {
+        path: to.to_owned(),
+        before,
+        after_sha256: state::sha256_hex(text.as_bytes()),
+    };
+    state::record(ctx, NAME, step)?;
+    ctx.write_file(to, &text)
 }
 
 #[cfg(test)]
@@ -447,5 +458,25 @@ mod tests {
         odd(&mut t, &["send", "laptop", "--dry-run"]);
         assert!(t.state_dir().join("carry/odd-carry.tar").exists());
         assert!(old.exists());
+    }
+
+    #[test]
+    fn a_file_that_is_not_copied_is_named_and_exits_1() {
+        let mut t = host();
+        received(&t);
+        let latin1 = b"# Caf\xe9\n";
+        // One file that came, and one file of the person, are not UTF-8.
+        std::fs::write(t.state_dir().join("carry/files/.profile"), latin1).unwrap();
+        std::fs::write(t.home().join(".gitconfig"), latin1).unwrap();
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
+        let out = t.output();
+        assert!(!out.contains("are in your home directory"), "{out}");
+        assert!(out.contains("  .profile: it is not UTF-8"), "{out}");
+        assert!(out.contains("  .gitconfig: "), "{out}");
+        // The other file is there.
+        let config = t.home().join(".ssh/config");
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "Host new\n");
+        odd(&mut t, &["--undo"]);
+        assert_eq!(std::fs::read(t.home().join(".gitconfig")).unwrap(), latin1);
     }
 }
