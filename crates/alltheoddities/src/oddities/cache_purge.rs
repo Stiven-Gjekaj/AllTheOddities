@@ -163,6 +163,16 @@ fn prune_pnpm(ctx: &mut Ctx<'_>, store: &Path) -> Result<()> {
 /// The caches of this host, by name. Not each one exists.
 fn known(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
     let h = |rel: &str| ctx.home.join(rel);
+    // A tool ignores a relative path in these variables, or starts it in the
+    // folder of a project.
+    let moved = |name: &str, usual: PathBuf| match ctx.env.get(name).map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => usual,
+    };
+    let npm = |usual| moved("npm_config_cache", usual).join("_cacache");
+    let cargo = moved("CARGO_HOME", h(".cargo")).join("registry/cache");
+    let gradle = moved("GRADLE_USER_HOME", h(".gradle")).join("caches");
+    let cache = moved("XDG_CACHE_HOME", h(".cache"));
     let local = ctx
         .env
         .get("LOCALAPPDATA")
@@ -171,33 +181,33 @@ fn known(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
     let l = |rel: &str| local.join(rel);
     match ctx.host.os {
         Os::MacOs => vec![
-            ("npm", h(".npm/_cacache")),
+            ("npm", npm(h(".npm"))),
             ("pnpm", h("Library/pnpm/store")),
             ("yarn", h("Library/Caches/Yarn")),
             ("pip", h("Library/Caches/pip")),
-            ("cargo", h(".cargo/registry/cache")),
+            ("cargo", cargo),
             ("go", h("Library/Caches/go-build")),
-            ("gradle", h(".gradle/caches")),
+            ("gradle", gradle),
             ("xcode", h("Library/Developer/Xcode/DerivedData")),
             ("homebrew", h("Library/Caches/Homebrew")),
         ],
         Os::Linux => vec![
-            ("npm", h(".npm/_cacache")),
+            ("npm", npm(h(".npm"))),
             ("pnpm", h(".local/share/pnpm/store")),
-            ("yarn", h(".cache/yarn")),
-            ("pip", h(".cache/pip")),
-            ("cargo", h(".cargo/registry/cache")),
-            ("go", h(".cache/go-build")),
-            ("gradle", h(".gradle/caches")),
+            ("yarn", cache.join("yarn")),
+            ("pip", cache.join("pip")),
+            ("cargo", cargo),
+            ("go", cache.join("go-build")),
+            ("gradle", gradle),
         ],
         Os::Windows => vec![
-            ("npm", l("npm-cache/_cacache")),
+            ("npm", npm(l("npm-cache"))),
             ("pnpm", l("pnpm/store")),
             ("yarn", l("Yarn/Cache")),
             ("pip", l("pip/Cache")),
-            ("cargo", h(".cargo/registry/cache")),
+            ("cargo", cargo),
             ("go", l("go-build")),
-            ("gradle", h(".gradle/caches")),
+            ("gradle", gradle),
         ],
     }
 }
@@ -460,5 +470,34 @@ mod tests {
         let out = t.output();
         assert!(out.contains("is a link to"), "{out}");
         assert!(out.contains("Freed 0 B"), "{out}");
+    }
+
+    #[test]
+    fn a_variable_moves_a_cache() {
+        let mut t = TestCtx::new(Os::Linux);
+        let usual = fill(&t, ".cache/pip", 10);
+        for (name, dir) in [
+            ("XDG_CACHE_HOME", "c"),
+            ("CARGO_HOME", "r"),
+            ("GRADLE_USER_HOME", "g"),
+            ("npm_config_cache", "n"),
+        ] {
+            let dir = t.home().join(dir).to_string_lossy().into_owned();
+            t.env.insert(name.into(), dir);
+        }
+        let moved = [
+            fill(&t, "c/pip", 1),
+            fill(&t, "r/registry/cache", 1),
+            fill(&t, "g/caches", 1),
+            fill(&t, "n/_cacache", 1),
+        ];
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Done);
+        assert!(moved.iter().all(|dir| !dir.exists()), "{}", t.output());
+        assert!(usual.exists());
+
+        // A relative path is not a place that odd knows.
+        t.env.insert("XDG_CACHE_HOME".into(), "c".into());
+        assert_eq!(odd(&mut t, &["--only", "pip"]), Exit::Done);
+        assert!(!usual.exists());
     }
 }
