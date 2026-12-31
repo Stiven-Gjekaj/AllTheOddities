@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::ask::Ask;
 use crate::host::{Host, Os};
@@ -150,14 +150,25 @@ impl Ctx<'_> {
         }
     }
 
+    /// An error when `program` is fish and `odd` runs under sudo. fish keeps its
+    /// variables for each person, so it would read and set those of root.
+    pub fn fish_of_the_person(&self, program: &str) -> Result<()> {
+        if program == "fish" && self.is_admin && self.env.contains_key("SUDO_USER") {
+            bail!("fish keeps its variables for each person. Run odd without sudo");
+        }
+        Ok(())
+    }
+
     /// Runs a command that only reads. It runs in dry-run too.
     pub fn query(&self, program: &str, args: &[&str]) -> Result<Output> {
+        self.fish_of_the_person(program)?;
         self.runner.run(program, args)
     }
 
     /// Runs a command that changes the host. In dry-run it prints the
     /// command, and gives a success with no text.
     pub fn change(&mut self, program: &str, args: &[&str]) -> Result<Output> {
+        self.fish_of_the_person(program)?;
         if self.dry_run {
             let line = std::iter::once(program)
                 .chain(args.iter().copied())

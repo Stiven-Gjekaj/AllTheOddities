@@ -258,6 +258,7 @@ fn fish_form(dir: &str) -> String {
 }
 
 fn fish_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+    ctx.fish_of_the_person("fish")?;
     if !std::path::Path::new(dir).is_dir() {
         bail!("fish takes only a directory that exists, and {dir} does not exist");
     }
@@ -576,6 +577,20 @@ mod tests {
             script.ends_with("true; set -U fish_user_paths $keep"),
             "{script}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_under_sudo_changes_nothing() {
+        let mut t = unix("/usr/bin/fish");
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("fish", &[], Output::ok(""));
+        t.runner.answer("chown", &[], Output::ok(""));
+        let dir = t.dir.path().to_string_lossy().into_owned();
+        assert_eq!(odd(&mut t, &["path", "add", &dir]), Exit::Failed);
+        assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
+        assert!(t.output().contains("without sudo"), "{}", t.output());
+        assert!(state::steps(&t.ctx(), NAME).unwrap().is_empty());
     }
 
     #[test]

@@ -519,6 +519,26 @@ mod tests {
     }
 
     #[test]
+    fn fish_under_sudo_changes_nothing_and_keeps_the_record() {
+        let old = "set -Ue EDITOR";
+        let mut t = fish(old);
+        fish_set(&mut t, old);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        // Root has no such variable.
+        fish_has(&t, old);
+        let calls = t.runner.calls().len();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap().len(), 1);
+        assert_eq!(odd(&mut t, &["set", "PAGER", "less"]), Exit::Failed);
+        assert_eq!(odd(&mut t, &["unset", "EDITOR"]), Exit::Failed);
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap().len(), 1);
+        let fish = |c: &&Vec<String>| c[0] == "fish";
+        assert_eq!(t.runner.calls()[calls..].iter().filter(fish).count(), 0);
+        assert!(t.output().contains("without sudo"), "{}", t.output());
+    }
+
+    #[test]
     fn list_shows_the_names_of_an_older_record() {
         let mut t = unix();
         let step = Undo::Run {
