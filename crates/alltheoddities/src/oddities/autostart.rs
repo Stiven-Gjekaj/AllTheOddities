@@ -307,9 +307,8 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
         }
         Os::Windows => {
             let value = format!("odd-{name}");
-            let before = crate::winreg::read(ctx, RUN_KEY, &value)?;
-            state::record(ctx, NAME, crate::winreg::undo_step(RUN_KEY, &value, before))?;
-            crate::winreg::write(ctx, RUN_KEY, &value, "REG_SZ", &windows_line(command))?;
+            let line = windows_line(command);
+            crate::winreg::set(ctx, NAME, RUN_KEY, &value, "REG_SZ", &line)?;
         }
     }
     ctx.done(&match ctx.host.os {
@@ -743,5 +742,24 @@ mod tests {
         t.runner.answer("launchctl", &["list"], gone);
         assert_eq!(odd(&mut t, &ARGS), Exit::Failed);
         assert!(!t.output().contains("runs now"), "{}", t.output());
+    }
+
+    #[test]
+    fn undo_keeps_a_run_value_that_changed_later() {
+        let mut t = host(Os::Windows);
+        // The value is not there, and then it is.
+        let read = ["query", RUN_KEY, "/v", "odd-sync"];
+        t.runner
+            .effect("reg", |args| assert_ne!(args.get(1), Some(&"HKLM")));
+        run_value(&t, "odd-sync");
+        for _ in 0..3 {
+            t.runner
+                .answer_once("reg", &read, Output::fail(1, "not found"));
+        }
+        assert_eq!(odd(&mut t, &ARGS), Exit::Done);
+        let mine = Output::ok("\r\n    odd-sync    REG_SZ    C:\\mine.exe\r\n");
+        t.runner.answer("reg", &read, mine);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c[1] == "delete"));
     }
 }
