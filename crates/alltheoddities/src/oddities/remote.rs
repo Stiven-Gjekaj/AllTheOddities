@@ -47,10 +47,14 @@ impl Oddity for Remote {
                     program: "launchctl".into(),
                     args: vec!["unload".into(), "-w".into(), MAC_PLIST.into()],
                 };
-                state::record(ctx, NAME, undo)?;
+                state::record(ctx, NAME, undo.clone())?;
                 ok(ctx, "launchctl", &["load", "-w", MAC_PLIST])?;
                 // launchctl load can print an error and still give a success.
                 if !ctx.dry_run && !mac_is_on(ctx)? {
+                    // The person can turn it on by hand now, and undo must not
+                    // turn that off. So go back at once.
+                    ok(ctx, "launchctl", &["unload", "-w", MAC_PLIST])?;
+                    state::forget(ctx, NAME, &|s| *s == undo)?;
                     bail!(
                         "macOS did not turn on Screen Sharing. Turn it on in System Settings > General > Sharing > Screen Sharing"
                     );
@@ -100,8 +104,11 @@ impl Oddity for Remote {
                         program: "grdctl".into(),
                         args: vec!["rdp".into(), "disable".into()],
                     };
-                    state::record(ctx, NAME, undo)?;
-                    ok(ctx, "grdctl", &["rdp", "enable"])?;
+                    state::record(ctx, NAME, undo.clone())?;
+                    if let Err(why) = ok(ctx, "grdctl", &["rdp", "enable"]) {
+                        state::forget(ctx, NAME, &|s| *s == undo)?;
+                        return Err(why);
+                    }
                 }
                 ctx.done("GNOME Remote Desktop is on.");
                 ctx.say("Set its user name and password in Settings > System > Remote Desktop. grdctl takes them only on the command line, where other programs can read them.");
@@ -242,6 +249,18 @@ mod tests {
         assert_eq!(odd(&mut t, &[]), Exit::Failed);
         assert!(!t.output().contains("is on"), "{}", t.output());
         assert!(t.output().contains("System Settings"), "{}", t.output());
+        // The person turns it on by hand after this, and undo must keep that.
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
+    }
+
+    #[test]
+    fn linux_that_refuses_leaves_no_step() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.with_path(&["grdctl"]);
+        t.runner.answer("grdctl", &["status"], Output::ok(""));
+        t.runner.answer("grdctl", &["rdp"], Output::fail(1, "no"));
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
     }
 
     #[test]

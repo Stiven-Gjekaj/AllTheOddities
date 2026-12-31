@@ -118,7 +118,11 @@ What each oddity cannot do on each host, and what the tests do not cover.
 - `odd` sees only a rule for exactly the port. A service or a range, such as
   `OpenSSH` in ufw, can keep the port open after `close`.
 - firewalld has one set of rules for now and one for each later start. `odd`
-  changes both, in the default zone only.
+  changes both, in the zone of the interface of the default route. A zone that
+  firewalld selects by the address of the sender is not the zone that `odd`
+  changes.
+- A port that version 2026.12.1 opened is in the default zone of firewalld.
+  Undo closes it there.
 
 ## odd wifi-pass
 

@@ -10,6 +10,8 @@ use crate::oddity::Oddity;
 use crate::state::{self, Undo};
 
 const NAME: &str = "firewall";
+/// The exit code of `firewall-cmd` for a zone that does not exist.
+const NO_SUCH_ZONE: i32 = 112;
 
 /// `odd firewall`.
 pub struct Firewall;
@@ -75,7 +77,7 @@ impl Oddity for Firewall {
                 ));
             }
         } else {
-            if close_port(ctx, &places, &spec)? {
+            if close_port(ctx, places, &spec)? {
                 ctx.done(&format!("Port {spec} is closed."));
             } else {
                 ctx.say(&format!(
@@ -165,13 +167,26 @@ fn open_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
 /// Closes a port, and takes the steps that close it out of the record. For a
 /// rule that odd did not make, it records how to put the rule back. Gives false
 /// when there is no rule to delete.
-fn close_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
+fn close_port(ctx: &mut Ctx<'_>, mut places: Vec<Place>, spec: &str) -> Result<bool> {
+    // The network can have another zone now than when odd opened the port.
+    let program = places.first().map(Place::program);
+    let mut opened = Vec::new();
+    for step in state::steps(ctx, NAME)? {
+        if port_of(&step).as_deref() == Some(spec) {
+            opened.extend(places_of(ctx, &step)?);
+        }
+    }
+    for place in &opened {
+        if Some(place.program()) == program && !places.contains(place) {
+            places.push(place.clone());
+        }
+    }
     let mut changed = false;
-    for place in places {
+    for place in &places {
         let mut rules = place.rules(ctx, spec)?;
         rules.retain(|r| !denies(r));
         let before = state::steps(ctx, NAME)?;
-        let ours = before.iter().any(|s| place.opened(s, spec));
+        let ours = opened.contains(place);
         for rule in rules {
             warn_ssh(ctx, spec);
             let close = place.close_rule(&rule, spec);
@@ -188,8 +203,11 @@ fn close_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
             }
             changed = true;
         }
-        state::forget(ctx, NAME, &|s| place.opened(s, spec))?;
     }
+    // Each place that odd opened with this firewall has no rule now.
+    state::forget(ctx, NAME, &|s| {
+        port_of(s).as_deref() == Some(spec) && program_of(s).as_deref() == program
+    })?;
     // Version 2026.12.1 recorded one reload of firewalld for all its ports.
     if !state::steps(ctx, NAME)?
         .iter()
@@ -212,46 +230,122 @@ fn denies(rule: &[String]) -> bool {
     )
 }
 
+/// The places that a step of [`port_of`] closes. Version 2026.12.1 named no
+/// zone, so firewalld took the default one, for now and for each later start.
+fn places_of(ctx: &Ctx<'_>, step: &Undo) -> Result<Vec<Place>> {
+    Ok(match step {
+        Undo::Call { arg, .. } => arg
+            .split_once(" in ")
+            .and_then(|(_, word)| Place::from_word(word))
+            .into_iter()
+            .collect(),
+        Undo::Run { program, .. } if program == "netsh" => vec![Place::Windows],
+        Undo::Run { program, .. } if program == "ufw" => vec![Place::Ufw],
+        Undo::Run { .. } => firewalld(default_zone(ctx)?),
+        _ => Vec::new(),
+    })
+}
+
+/// The program that runs for a step.
+fn program_of(step: &Undo) -> Option<String> {
+    match step {
+        Undo::Call { arg, .. } => {
+            let (_, word) = arg.split_once(" in ")?;
+            Some(Place::from_word(word)?.program().to_owned())
+        }
+        Undo::Run { program, .. } => Some(program.clone()),
+        _ => None,
+    }
+}
+
+fn firewalld(zone: String) -> Vec<Place> {
+    vec![Place::Permanent(zone.clone()), Place::Runtime(zone)]
+}
+
+/// The zone of firewalld for an interface that has none of its own.
+fn default_zone(ctx: &Ctx<'_>) -> Result<String> {
+    let out = ctx.query("firewall-cmd", &["--get-default-zone"])?;
+    let zone = out.stdout.trim();
+    if !out.success() || zone.is_empty() {
+        bail!(
+            "odd could not read the default zone of firewalld: {}",
+            out.reason()
+        );
+    }
+    Ok(zone.to_owned())
+}
+
+/// The zone of the interface of the default route. An interface with no zone,
+/// and a computer with no default route, use the default zone.
+fn zone(ctx: &Ctx<'_>) -> Result<String> {
+    let route = ctx.query("ip", &["route", "show", "default"]).ok();
+    if let Some(dev) = route.and_then(|o| super::dns::route_device(&o.stdout)) {
+        let ask = format!("--get-zone-of-interface={dev}");
+        // The answer is `no zone`, with the exit code 2, when it has none.
+        let out = ctx.query("firewall-cmd", &[&ask])?;
+        let zone = out.stdout.trim();
+        if out.success() && !zone.is_empty() {
+            return Ok(zone.to_owned());
+        }
+    }
+    default_zone(ctx)
+}
+
 /// One set of rules of a firewall.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Place {
     Windows,
     Ufw,
-    /// The rules of firewalld that stay after a restart. The rules of now and
-    /// the permanent rules are two sets. A reload would copy one to the other,
-    /// and drop each rule that is only for now.
-    Permanent,
-    /// The rules of firewalld that work now.
-    Runtime,
+    /// The rules of a zone of firewalld that stay after a restart. The rules of
+    /// now and the permanent rules are two sets. A reload would copy one to the
+    /// other, and drop each rule that is only for now.
+    Permanent(String),
+    /// The rules of a zone of firewalld that work now.
+    Runtime(String),
 }
 
 impl Place {
     /// The name in the record.
-    fn word(self) -> &'static str {
+    fn word(&self) -> String {
         match self {
-            Place::Windows => "the Windows firewall",
-            Place::Ufw => "ufw",
-            Place::Permanent => "firewalld (permanent)",
-            Place::Runtime => "firewalld",
+            Place::Windows => "the Windows firewall".into(),
+            Place::Ufw => "ufw".into(),
+            Place::Permanent(zone) => format!("the permanent zone {zone}"),
+            Place::Runtime(zone) => format!("the zone {zone}"),
         }
     }
 
     fn from_word(word: &str) -> Option<Place> {
-        [Place::Windows, Place::Ufw, Place::Permanent, Place::Runtime]
+        if let Some(zone) = word.strip_prefix("the permanent zone ") {
+            return Some(Place::Permanent(zone.to_owned()));
+        }
+        if let Some(zone) = word.strip_prefix("the zone ") {
+            return Some(Place::Runtime(zone.to_owned()));
+        }
+        [Place::Windows, Place::Ufw]
             .into_iter()
             .find(|p| p.word() == word)
     }
 
-    fn program(self) -> &'static str {
+    fn program(&self) -> &'static str {
         match self {
             Place::Windows => "netsh",
             Place::Ufw => "ufw",
-            Place::Permanent | Place::Runtime => "firewall-cmd",
+            Place::Permanent(_) | Place::Runtime(_) => "firewall-cmd",
+        }
+    }
+
+    /// The arguments of `firewall-cmd` for the rules of a zone.
+    fn in_zone(&self, option: &str) -> Vec<String> {
+        match self {
+            Place::Permanent(zone) => words(&["--permanent", option, &format!("--zone={zone}")]),
+            Place::Runtime(zone) => words(&[option, &format!("--zone={zone}")]),
+            _ => Vec::new(),
         }
     }
 
     /// The arguments that open a port, such as `22/tcp`.
-    fn open(self, spec: &str) -> Vec<String> {
+    fn open(&self, spec: &str) -> Vec<String> {
         let (port, proto) = spec.split_once('/').unwrap_or((spec, "tcp"));
         match self {
             Place::Windows => words(&[
@@ -266,14 +360,13 @@ impl Place {
                 &format!("localport={port}"),
             ]),
             Place::Ufw => words(&["allow", spec]),
-            Place::Permanent => words(&["--permanent", &format!("--add-port={spec}")]),
-            Place::Runtime => words(&[&format!("--add-port={spec}")]),
+            _ => self.in_zone(&format!("--add-port={spec}")),
         }
     }
 
     /// The arguments that delete one rule of [`Place::rules`].
-    fn close_rule(self, rule: &[String], spec: &str) -> Vec<String> {
-        if self != Place::Ufw {
+    fn close_rule(&self, rule: &[String], spec: &str) -> Vec<String> {
+        if *self != Place::Ufw {
             return self.close(spec);
         }
         // ufw finds a rule by its action and its port, with no comment.
@@ -282,30 +375,19 @@ impl Place {
     }
 
     /// The arguments that close a port that odd opened.
-    fn close(self, spec: &str) -> Vec<String> {
+    fn close(&self, spec: &str) -> Vec<String> {
         match self {
             Place::Windows => {
                 let name = format!("name=odd-{}", spec.replace('/', "-"));
                 words(&["advfirewall", "firewall", "delete", "rule", &name])
             }
             Place::Ufw => words(&["delete", "allow", spec]),
-            Place::Permanent => words(&["--permanent", &format!("--remove-port={spec}")]),
-            Place::Runtime => words(&[&format!("--remove-port={spec}")]),
+            _ => self.in_zone(&format!("--remove-port={spec}")),
         }
     }
 
-    /// True for a step that closes the port here, because odd opened it.
-    fn opened(self, step: &Undo, spec: &str) -> bool {
-        port_of(step).as_deref() == Some(spec)
-            && match step {
-                Undo::Call { arg, .. } => arg.ends_with(&format!(" in {}", self.word())),
-                Undo::Run { program, .. } => program == self.program(),
-                _ => false,
-            }
-    }
-
     /// The rules for exactly this port, as the arguments that make them.
-    fn rules(self, ctx: &Ctx<'_>, spec: &str) -> Result<Vec<Vec<String>>> {
+    fn rules(&self, ctx: &Ctx<'_>, spec: &str) -> Result<Vec<Vec<String>>> {
         let there = match self {
             Place::Windows => {
                 let name = format!("name=odd-{}", spec.replace('/', "-"));
@@ -323,16 +405,15 @@ impl Place {
                     .filter_map(|l| ufw_rule(l, spec))
                     .collect());
             }
-            Place::Permanent | Place::Runtime => {
-                let ask = format!("--query-port={spec}");
-                let args = match self {
-                    Place::Permanent => vec!["--permanent", &ask],
-                    _ => vec![ask.as_str()],
-                };
+            Place::Permanent(_) | Place::Runtime(_) => {
+                let args = self.in_zone(&format!("--query-port={spec}"));
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = ctx.query("firewall-cmd", &args)?;
                 match out.stdout.trim() {
                     "yes" => true,
                     "no" => false,
+                    // The person can delete the zone, with its rules.
+                    _ if out.status == NO_SUCH_ZONE => false,
                     _ => bail!(
                         "odd could not read the rules of firewalld: {}",
                         out.reason()
@@ -392,7 +473,7 @@ fn places(ctx: &Ctx<'_>) -> Result<Vec<Place>> {
     if ctx.runner.on_path("firewall-cmd")
         && ctx.query("firewall-cmd", &["--state"])?.stdout.trim() == "running"
     {
-        return Ok(vec![Place::Permanent, Place::Runtime]);
+        return Ok(firewalld(zone(ctx)?));
     }
     Ok(Vec::new())
 }
@@ -501,7 +582,112 @@ mod tests {
         t.runner.answer("firewall-cmd", &[], Output::ok("no\n"));
         t.runner
             .answer("firewall-cmd", &["--state"], Output::ok("running\n"));
+        in_zone(&t, Output::ok("public\n"));
+        t.runner.answer(
+            "firewall-cmd",
+            &["--get-default-zone"],
+            Output::ok("public\n"),
+        );
         t
+    }
+
+    /// The answer of firewalld for the zone of the interface in use.
+    fn in_zone(t: &TestCtx, zone: Output) {
+        let route = Output::ok("default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n");
+        t.runner.answer("ip", &["route", "show", "default"], route);
+        t.runner
+            .answer("firewall-cmd", &["--get-zone-of-interface=wlan0"], zone);
+    }
+
+    /// The rules for port 80 that firewalld has in each zone from now on.
+    fn port_80_is_open_in(t: &TestCtx, open: &str) {
+        for zone in ["home", "public"] {
+            let zone_arg = format!("--zone={zone}");
+            let ask = ["--permanent", "--query-port=80/tcp", &zone_arg];
+            let answer = if zone == open { "yes\n" } else { "no\n" };
+            for args in [&ask[..], &ask[1..]] {
+                t.runner.answer("firewall-cmd", args, Output::ok(answer));
+            }
+        }
+    }
+
+    #[test]
+    fn firewalld_opens_and_closes_the_port_in_the_zone_of_the_interface() {
+        let mut t = linux(false, true);
+        in_zone(&t, Output::ok("home\n"));
+        assert_eq!(odd(&mut t, &["open", "80"]), Exit::Done);
+        port_80_is_open_in(&t, "home");
+        // The computer goes to another network before undo.
+        in_zone(&t, Output::ok("public\n"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        for verb in ["add", "remove"] {
+            let port = format!("--{verb}-port=80/tcp");
+            let change = ["firewall-cmd", "--permanent", &port, "--zone=home"];
+            assert!(ran(&t, &change), "{verb}");
+            assert!(ran(&t, &["firewall-cmd", &port, "--zone=home"]), "{verb}");
+        }
+    }
+
+    #[test]
+    fn firewalld_puts_an_interface_with_no_zone_in_the_default_one() {
+        let mut t = linux(false, true);
+        in_zone(&t, Output::fail(2, "no zone"));
+        odd(&mut t, &["open", "80"]);
+        assert!(ran(
+            &t,
+            &["firewall-cmd", "--add-port=80/tcp", "--zone=public"]
+        ));
+    }
+
+    #[test]
+    fn close_finds_the_port_that_odd_opened_in_another_zone() {
+        let mut t = linux(false, true);
+        in_zone(&t, Output::ok("home\n"));
+        odd(&mut t, &["open", "80"]);
+        port_80_is_open_in(&t, "home");
+        in_zone(&t, Output::ok("public\n"));
+        assert_eq!(odd(&mut t, &["close", "80"]), Exit::Done);
+        assert!(t.output().contains("is closed"), "{}", t.output());
+        assert!(ran(
+            &t,
+            &["firewall-cmd", "--remove-port=80/tcp", "--zone=home"]
+        ));
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
+    }
+
+    #[test]
+    fn close_finds_the_port_of_the_last_release_in_the_default_zone() {
+        let mut t = linux(false, true);
+        in_zone(&t, Output::ok("home\n"));
+        for args in [
+            vec!["--reload"],
+            vec!["--permanent", "--remove-port=80/tcp"],
+        ] {
+            let step = Undo::Run {
+                program: "firewall-cmd".into(),
+                args: words(&args),
+            };
+            state::record(&mut t.ctx(), NAME, step).unwrap();
+        }
+        port_80_is_open_in(&t, "public");
+        odd(&mut t, &["close", "80"]);
+        assert!(ran(
+            &t,
+            &["firewall-cmd", "--remove-port=80/tcp", "--zone=public"]
+        ));
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
+    }
+
+    #[test]
+    fn undo_is_done_when_the_zone_is_gone() {
+        let mut t = linux(false, true);
+        in_zone(&t, Output::ok("home\n"));
+        odd(&mut t, &["open", "80"]);
+        let gone = || Output::fail(112, "Error: INVALID_ZONE: home");
+        let ask = ["--permanent", "--query-port=80/tcp", "--zone=home"];
+        t.runner.answer("firewall-cmd", &ask, gone());
+        t.runner.answer("firewall-cmd", &ask[1..], gone());
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
     }
 
     /// A Windows with no rule of odd.

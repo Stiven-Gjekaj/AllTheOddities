@@ -66,9 +66,15 @@ fn macos(ctx: &mut Ctx<'_>) -> Result<()> {
         ctx.say("Remote Login is on already.");
         return Ok(());
     }
+    let before = state::steps(ctx, NAME)?;
     undo_run(ctx, "systemsetup", &["-f", "-setremotelogin", "off"])?;
     let out = ctx.change("systemsetup", &["-setremotelogin", "on"])?;
-    if format!("{}{}", out.stdout, out.stderr).contains("Full Disk Access") {
+    let needs_access = format!("{}{}", out.stdout, out.stderr).contains("Full Disk Access");
+    if needs_access || !out.success() {
+        // The person can turn it on by hand now, and undo must keep that.
+        state::forget(ctx, NAME, &|s| !before.contains(s))?;
+    }
+    if needs_access {
         bail!("{FDA_STEPS}");
     }
     if !out.success() {
@@ -370,6 +376,23 @@ mod tests {
             err.contains("System Settings > General > Sharing > Remote Login"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn macos_that_refuses_leaves_no_undo_step() {
+        for refused in [
+            Output::ok("Turning Remote Login on or off requires Full Disk Access privileges."),
+            Output::fail(1, "no"),
+        ] {
+            let mut t = TestCtx::new(Os::MacOs);
+            let off = Output::ok("Remote Login: Off\n");
+            t.runner.answer("systemsetup", &["-getremotelogin"], off);
+            t.runner
+                .answer("systemsetup", &["-setremotelogin"], refused);
+            enable(&mut t.ctx()).unwrap_err();
+            // The person turns it on by hand after this, and undo keeps it.
+            assert_eq!(undo_steps(&mut t), []);
+        }
     }
 
     fn linux(distro: &str) -> TestCtx {

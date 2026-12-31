@@ -345,11 +345,18 @@ impl Drop for KeyFile {
 
 /// The state of tailscaled, such as `Running` or `NeedsLogin`.
 fn backend_state(ctx: &Ctx<'_>, cli: &str) -> String {
-    ctx.query(cli, &["status", "--json"])
+    let status = ctx
+        .query(cli, &["status", "--json"])
         .ok()
         .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
-        .and_then(|v| v["BackendState"].as_str().map(str::to_owned))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let state = status["BackendState"].as_str().unwrap_or_default();
+    // A computer that is on a tailnet has no state of its own until its first
+    // answer from the tailnet, so with no network it never has one.
+    if state == "NoState" && status["HaveNodeKey"] == true {
+        return "Starting".into();
+    }
+    state.to_owned()
 }
 
 /// The steps that give back the state that was there. A computer that was on
@@ -848,6 +855,17 @@ mod tests {
         for state in ["NeedsLogin", "NoState"] {
             assert_eq!(steps_after(state, Output::ok(""), "", &[]), ["logout"]);
         }
+    }
+
+    #[test]
+    fn undo_keeps_a_login_that_tailscaled_does_not_use_yet() {
+        // tailscaled says NoState until the first answer of its server. That
+        // answer does not come with no network.
+        let state = "NoState\",\"HaveNodeKey\":true,\"x\":\"";
+        assert!(steps_after(state, Output::ok(""), "", &[]).is_empty());
+        let off = "{\"RunSSH\": false}";
+        let steps = steps_after(state, Output::ok(""), off, &["--tailscale-ssh"]);
+        assert_eq!(steps, ["set --ssh=false"]);
     }
 
     #[test]
