@@ -83,24 +83,32 @@ pub fn count(ctx: &Ctx<'_>) -> usize {
         .unwrap_or(0)
 }
 
-/// Adds each public key of a GitHub user that the file does not have.
-/// Gives the number of keys in the file after the step.
-pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
+/// Reads the public keys of a GitHub user. It gives an error also when `odd`
+/// cannot change the file of the keys, so a run stops before its first change.
+pub fn fetch(ctx: &Ctx<'_>, user: &str) -> Result<Vec<String>> {
     let url = format!("https://github.com/{user}.keys");
-    let keys = ctx
+    let page = ctx
         .http
         .get(&url)
         .with_context(|| format!("could not read the keys of {user}"))?;
+    let lines = page.lines().map(str::trim).filter(|k| is_key(k));
+    let keys: Vec<String> = lines.map(str::to_owned).collect();
+    if keys.is_empty() && !page.trim().is_empty() {
+        bail!("{url} did not give a public key");
+    }
+    state::read_text(&authorized_keys_path(ctx))?;
+    Ok(keys)
+}
+
+/// Adds each key of [`fetch`] that the file does not have. Gives the number of
+/// keys in the file after the step.
+pub fn add(ctx: &mut Ctx<'_>, user: &str, keys: &[String]) -> Result<usize> {
     let path = authorized_keys_path(ctx);
     let before = state::read_text(&path)?;
     let mut text = before.clone().unwrap_or_default();
     let has = |text: &str, key: &str| text.lines().any(|l| l.trim() == key);
     let mut added = 0;
-    let new: Vec<&str> = keys.lines().map(str::trim).filter(|k| is_key(k)).collect();
-    if new.is_empty() && !keys.trim().is_empty() {
-        bail!("{url} did not give a public key");
-    }
-    for key in new {
+    for key in keys {
         if !has(&text, key) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -176,6 +184,11 @@ mod tests {
     use crate::host::Os;
     use crate::run::Output;
     use crate::testing::TestCtx;
+
+    fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
+        let keys = fetch(ctx, user)?;
+        add(ctx, user, &keys)
+    }
 
     const KEYS: &str = "ssh-ed25519 AAAA1\nssh-ed25519 AAAA2\n";
 

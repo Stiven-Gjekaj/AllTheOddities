@@ -101,6 +101,47 @@ pub fn key_path(m: &ArgMatches, ctx: &Ctx<'_>) -> PathBuf {
         .unwrap_or_else(|| ctx.home.join(".ssh").join("id_ed25519"))
 }
 
+/// Does the in part. Gives false when a step for the keys failed.
+fn inbound(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<bool> {
+    let user = match m.get_one::<String>("github-user") {
+        Some(u) => Some(u.clone()),
+        None => ctx
+            .ask
+            .text("Which GitHub user may log in with their public keys?", None),
+    };
+    // The keys come before the server. With a wrong name, a new server would
+    // take passwords and have no key.
+    let new = match &user {
+        Some(user) => match keys::fetch(ctx, user) {
+            Ok(new) => new,
+            Err(e) => {
+                ctx.say(&format!("odd {NAME}: {e:#}"));
+                ctx.say("The in part changed nothing.");
+                return Ok(false);
+            }
+        },
+        None => {
+            ctx.say("No GitHub user: odd adds no key.");
+            Vec::new()
+        }
+    };
+    server::enable(ctx)?;
+    let count = match &user {
+        Some(user) => keys::add(ctx, user, &new).map_err(|e| format!("{e:#}")),
+        None => Ok(keys::count(ctx)),
+    };
+    let mut good = count.is_ok();
+    if !m.get_flag("keep-passwords") {
+        if let Err(e) = keys_only::apply(ctx, count) {
+            ctx.say(&format!("odd {NAME}: {e:#}"));
+            good = false;
+        }
+    } else if let Err(why) = count {
+        ctx.say(&format!("odd {NAME}: {why}"));
+    }
+    Ok(good)
+}
+
 impl Oddity for Ssh {
     fn name(&self) -> &'static str {
         NAME
@@ -181,29 +222,10 @@ impl Oddity for Ssh {
         if parts.out {
             exit = out::run(m, ctx)?;
         }
-        if parts.inbound {
-            server::enable(ctx)?;
-            let user = match m.get_one::<String>("github-user") {
-                Some(u) => Some(u.clone()),
-                None => ctx
-                    .ask
-                    .text("Which GitHub user may log in with their public keys?", None),
-            };
-            let count = match user {
-                Some(user) => keys::add_from_github(ctx, &user).map_err(|e| format!("{e:#}")),
-                None => {
-                    ctx.say("No GitHub user: odd adds no key.");
-                    Ok(keys::count(ctx))
-                }
-            };
-            if !m.get_flag("keep-passwords") {
-                // Passwords stay on after a failure, and the server works. So
-                // the Tailscale part still runs, and the exit code is 1.
-                if let Err(e) = keys_only::apply(ctx, count) {
-                    ctx.say(&format!("odd {NAME}: {e:#}"));
-                    exit = Exit::Failed;
-                }
-            }
+        // Passwords stay on after a failure. So the Tailscale part still runs,
+        // and the exit code is 1.
+        if parts.inbound && !inbound(m, ctx)? {
+            exit = Exit::Failed;
         }
         if parts.tailscale {
             tailscale::join(m, ctx)?;
@@ -286,6 +308,27 @@ mod tests {
             odd(&mut t, &["--in"]);
             assert!(!passwords_off(&t), "{text:?}: {}", t.output());
         }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_keys_exits_1_and_starts_no_server() {
+        for args in [&["--keep-passwords"][..], &[]] {
+            let mut t = ssh_host();
+            let all = [&["--in", "--github-user", "nobody"], args].concat();
+            assert_eq!(odd(&mut t, &all), Exit::Failed);
+            assert!(t.output().contains("nobody"), "{}", t.output());
+            assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
+            assert!(!passwords_off(&t));
+        }
+    }
+
+    #[test]
+    fn keys_that_odd_cannot_change_start_no_server() {
+        let mut t = ssh_host();
+        put(&t.home().join(".ssh/authorized_keys"), b"\xe9\n");
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Failed);
+        assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
     }
 
     #[test]
