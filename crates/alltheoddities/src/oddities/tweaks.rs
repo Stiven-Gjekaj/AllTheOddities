@@ -199,15 +199,26 @@ fn read(ctx: &Ctx<'_>, s: &Setting) -> Result<Option<String>> {
     })
 }
 
-fn on_value(s: &Setting) -> &'static str {
+/// True when a value, as the host prints it, does the work of the tweak. A
+/// higher limit and a faster key are as good as the ones of the tweak.
+fn is_good(s: &Setting, value: Option<&str>) -> bool {
+    let number = |v: &str| v.parse::<u64>().ok();
+    let Some(value) = value else {
+        return false;
+    };
     match s {
-        Setting::Reg { on, .. } | Setting::Defaults { on, .. } | Setting::Sysctl { on, .. } => on,
+        Setting::Reg { on, .. } => value == *on,
+        Setting::Sysctl { on, .. } => number(value).is_some_and(|v| Some(v) >= number(on)),
+        Setting::Defaults { kind, on, .. } if *kind == "int" => {
+            number(value).is_some_and(|v| Some(v) <= number(on))
+        }
+        Setting::Defaults { kind, on, .. } => defaults_word(kind, value) == defaults_word(kind, on),
     }
 }
 
 fn is_on(ctx: &Ctx<'_>, t: &Tweak) -> Result<bool> {
     for s in t.settings {
-        if read(ctx, s)?.as_deref() != Some(on_value(s)) {
+        if !is_good(s, read(ctx, s)?.as_deref()) {
             return Ok(false);
         }
     }
@@ -225,16 +236,16 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// A bool of `defaults` as `defaults write -bool` takes it.
 fn defaults_word(kind: &str, v: &str) -> String {
-    match (kind, v) {
-        ("bool", "1") => "true".into(),
-        ("bool", "0") => "false".into(),
+    match (kind, v.to_lowercase().as_str()) {
+        ("bool", "1" | "yes" | "true") => "true".into(),
+        ("bool", "0" | "no" | "false") => "false".into(),
         _ => v.into(),
     }
 }
 
 fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
     let before = read(ctx, s)?;
-    if before.as_deref() == Some(on_value(s)) {
+    if is_good(s, before.as_deref()) {
         return Ok(());
     }
     match s {
@@ -583,5 +594,43 @@ mod tests {
         odd(&mut t, &["apply", "--dry-run"]);
         assert!(t.output().contains("would run: reg add"), "{}", t.output());
         assert!(!t.output().contains(" is on."), "{}", t.output());
+    }
+
+    #[test]
+    fn a_better_value_stays() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("sysctl", &["-n"], Output::ok("1048576\n"));
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Done);
+        assert!(!t.sys("/etc/sysctl.d/90-odd.conf").exists());
+
+        let mut t = macos();
+        let repeat = ["read", "NSGlobalDomain", "KeyRepeat"];
+        t.runner.answer("defaults", &repeat, Output::ok("1\n"));
+        assert_eq!(odd(&mut t, &["apply", "--only", "key-repeat"]), Exit::Done);
+        let writes: Vec<String> = t
+            .runner
+            .calls()
+            .iter()
+            .filter(|c| c[1] == "write")
+            .map(|c| c[3].clone())
+            .collect();
+        assert_eq!(writes, ["InitialKeyRepeat"]);
+    }
+
+    #[test]
+    fn a_word_is_a_bool_of_defaults() {
+        let shown = ["read", "com.apple.finder", "AppleShowAllFiles"];
+        let args = ["apply", "--only", "hidden-files"];
+        let mut t = macos();
+        t.runner.answer("defaults", &shown, Output::ok("YES\n"));
+        odd(&mut t, &args);
+        assert!(t.output().contains("on already"), "{}", t.output());
+
+        t.runner.answer("defaults", &shown, Output::ok("NO\n"));
+        odd(&mut t, &args);
+        odd(&mut t, &["--undo"]);
+        let calls = t.runner.calls();
+        let back = calls.iter().rfind(|c| c[1] == "write").unwrap();
+        assert_eq!(back[4..], ["-bool", "false"]);
     }
 }
