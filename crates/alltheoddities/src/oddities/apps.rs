@@ -304,11 +304,17 @@ fn install(ctx: &mut Ctx<'_>, path: &std::path::Path) -> Result<Exit> {
                 ) {
                     bail!("odd apps needs Homebrew on macOS");
                 }
-                let script = "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"";
+                // With curl inside the arguments of bash, a failed download is
+                // an empty script, and that succeeds.
+                let script = "script=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh) && /bin/bash -c \"$script\"";
                 if ctx.interactive("/bin/bash", &["-c", script])? != 0 {
                     bail!("the install of Homebrew failed");
                 }
-                brew(ctx).unwrap_or_else(|| "/opt/homebrew/bin/brew".into())
+                match brew(ctx) {
+                    Some(b) => b,
+                    None if ctx.dry_run => "/opt/homebrew/bin/brew".into(),
+                    None => bail!("the script of Homebrew ended, but there is no brew"),
+                }
             }
         };
     }
@@ -549,5 +555,32 @@ mod tests {
             assert_eq!(odd(&mut t, &["install"]), Exit::Done);
             assert_eq!(installs(&t).len(), count, "{status}");
         }
+    }
+
+    #[test]
+    fn no_brew_after_its_script_is_a_failure() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.runner.answer("/bin/bash", &[], Output::ok(""));
+        t.ask.push("y");
+        file(&t, r#"apps = ["git"]"#);
+        assert_eq!(odd(&mut t, &["install"]), Exit::Failed);
+        assert!(t.output().contains("there is no brew"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_download_of_the_brew_script_fails() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.runner.answer("/bin/bash", &[], Output::ok(""));
+        t.ask.push("y");
+        file(&t, r#"apps = ["git"]"#);
+        odd(&mut t, &["install"]);
+        // `false` takes the place of curl, so nothing goes on the network.
+        let script = t.runner.calls()[0][2].replace("curl", "false");
+        let status = std::process::Command::new("/bin/bash")
+            .args(["-c", &script])
+            .status()
+            .unwrap();
+        assert!(!status.success());
     }
 }
