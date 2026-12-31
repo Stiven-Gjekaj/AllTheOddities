@@ -613,7 +613,7 @@ mod tests {
         for arg in ["1", "2", "bad", "3"] {
             record(&mut t.ctx(), "x", run("a", arg)).unwrap();
         }
-        let mut some = |t: &mut TestCtx, pick: &[&str]| {
+        let some = |t: &mut TestCtx, pick: &[&str]| {
             let pick = |s: &Undo| matches!(s, Undo::Run { args, .. } if pick.contains(&&*args[0]));
             undo_some(&mut t.ctx(), "x", &mut no_call(), &pick).map_err(drop)
         };
