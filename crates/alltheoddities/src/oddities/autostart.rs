@@ -50,6 +50,12 @@ impl Oddity for Autostart {
         .subcommand(Command::new("list").about("List the commands that odd added"))
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
+        let changes = matches!(m.subcommand_name(), Some("add" | "remove"));
+        if changes && ctx.env.contains_key("SUDO_USER") {
+            ctx.say("A login belongs to one person, and sudo changes the one of root.");
+            ctx.say("Run odd autostart without sudo.");
+            return Ok(Exit::Usage);
+        }
         match m.subcommand() {
             Some(("add", a)) => {
                 let name = a.get_one::<String>("name").cloned().unwrap_or_default();
@@ -782,5 +788,16 @@ mod tests {
         let mut t = host(Os::Windows);
         let args = ["add", "x", "--", r"C:\tools\sync.exe"];
         assert_eq!(odd(&mut t, &args), Exit::Done);
+    }
+
+    #[test]
+    fn under_sudo_it_changes_nothing() {
+        for os in [Os::MacOs, Os::Linux] {
+            let mut t = host(os);
+            t.env.insert("SUDO_USER".into(), "you".into());
+            assert_eq!(odd(&mut t, &ARGS), Exit::Usage);
+            assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Usage);
+            assert!(t.runner.calls().is_empty());
+        }
     }
 }
