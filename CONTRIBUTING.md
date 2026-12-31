@@ -42,7 +42,7 @@ An oddity belongs in AllTheOddities when all of these are true:
 - It can undo its change, or it says before the change that it cannot.
 
 A general tool that many people need many times belongs in
-[AllTheTools](https://github.com/Stiven-Gjekaj/AllTheTools).
+[AllTheTools](https://github.com/ZeroWarnings/AllTheTools).
 
 ## The rule that comes before all the others
 

@@ -84,5 +84,5 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ```bash
-gh attestation verify odd-x86_64-unknown-linux-musl --repo Stiven-Gjekaj/AllTheOddities
+gh attestation verify odd-x86_64-unknown-linux-musl --repo ZeroWarnings/AllTheOddities
 ```

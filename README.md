@@ -6,7 +6,7 @@
 
 _One command, `odd`. The same oddity on Windows, on macOS and on Linux._
 
-[![Downloads](https://img.shields.io/github/downloads/Stiven-Gjekaj/AllTheOddities/total?style=for-the-badge&label=downloads&labelColor=030712&color=facc15&logo=github&logoColor=facc15)](https://github.com/Stiven-Gjekaj/AllTheOddities/releases)
+[![Downloads](https://img.shields.io/github/downloads/ZeroWarnings/AllTheOddities/total?style=for-the-badge&label=downloads&labelColor=030712&color=facc15&logo=github&logoColor=facc15)](https://github.com/ZeroWarnings/AllTheOddities/releases)
 ![Rust](https://img.shields.io/badge/rust-facc15?style=for-the-badge&logo=rust&logoColor=030712)
 ![Windows](https://img.shields.io/badge/windows-fb923c?style=for-the-badge&logo=windows&logoColor=030712)
 ![macOS](https://img.shields.io/badge/macos-f472b6?style=for-the-badge&logo=apple&logoColor=030712)
@@ -39,7 +39,7 @@ _One command, `odd`. The same oddity on Windows, on macOS and on Linux._
 
 **AllTheOddities** is one command, `odd`, with small fixes in it that each
 helped once. It is the sibling of
-[AllTheTools](https://github.com/Stiven-Gjekaj/AllTheTools).
+[AllTheTools](https://github.com/ZeroWarnings/AllTheTools).
 
 AllTheTools holds the tools that many people need many times. This repository
 holds the niche jobs: the steps that make a new computer ready, and the fix
@@ -80,13 +80,13 @@ on three systems with three different answers.
 On macOS or on Linux:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.sh | sh
 ```
 
 On Windows, in Windows PowerShell or in PowerShell 7:
 
 ```powershell
-irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.ps1 | iex
 ```
 
 The installer finds your system and your processor, downloads the binary of
@@ -107,12 +107,12 @@ sudo ~/.local/bin/odd hostname studio
 On a computer that has Homebrew (macOS, Linux) or Scoop (Windows):
 
 ```bash
-brew install stiven-gjekaj/tap/alltheoddities
+brew install zerowarnings/tap/alltheoddities
 ```
 
 ```powershell
-scoop bucket add stiven-gjekaj https://github.com/Stiven-Gjekaj/scoop-bucket
-scoop install stiven-gjekaj/alltheoddities
+scoop bucket add zerowarnings https://github.com/ZeroWarnings/scoop-bucket
+scoop install zerowarnings/alltheoddities
 ```
 
 Then the package manager updates `odd`: use `brew upgrade` or
@@ -123,11 +123,11 @@ Then the package manager updates `odd`: use `brew upgrade` or
 On a computer that you only set up, run `odd` one time and install nothing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh | sh -s -- ssh
+curl -fsSL https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.sh | sh -s -- ssh
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) ssh
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.ps1))) ssh
 ```
 
 Each installer is short. Read it before you run it, if you like:
