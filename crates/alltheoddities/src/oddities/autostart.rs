@@ -800,4 +800,20 @@ mod tests {
             assert!(t.runner.calls().is_empty());
         }
     }
+
+    #[test]
+    fn a_record_of_an_older_version_still_undoes() {
+        let mut t = host(Os::Windows);
+        run_value(&t, "odd-sync");
+        let old = serde_json::json!({ "steps": [
+            { "kind": "run", "program": "reg",
+              "args": ["delete", RUN_KEY, "/v", "odd-sync", "/f"] },
+        ]});
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        std::fs::write(t.state_dir().join("autostart.json"), old.to_string()).unwrap();
+        assert_eq!(odd(&mut t, &["list"]), Exit::Done);
+        assert!(t.output().contains("sync"), "{}", t.output());
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(t.runner.calls().iter().any(|c| c[1] == "delete"));
+    }
 }

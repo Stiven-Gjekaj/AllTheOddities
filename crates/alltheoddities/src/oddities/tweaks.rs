@@ -726,4 +726,23 @@ mod tests {
         assert_eq!(odd(&mut t, &["apply"]), Exit::Usage);
         assert!(t.runner.calls().is_empty());
     }
+
+    #[test]
+    fn a_record_of_an_older_version_still_undoes() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("sysctl", &["--system"], Output::ok(""));
+        let path = t.sys("/etc/sysctl.d/90-odd.conf");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "text of odd\n").unwrap();
+        let old = serde_json::json!({ "steps": [
+            { "kind": "run", "program": "sysctl", "args": ["--system"] },
+            { "kind": "restore-file", "path": path, "before": null,
+              "after_sha256": state::sha256_hex(b"text of odd\n") },
+        ]});
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        std::fs::write(t.state_dir().join("tweaks.json"), old.to_string()).unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!path.exists());
+        assert_eq!(t.runner.calls(), [["sysctl", "--system"]]);
+    }
 }
