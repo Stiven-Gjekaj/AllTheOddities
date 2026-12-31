@@ -116,10 +116,13 @@ fn current(ctx: &Ctx<'_>) -> Result<Option<String>> {
             name
         }
         Os::Linux => {
-            let out = ctx.query("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"])?;
+            let out = ctx.query(
+                "nmcli",
+                &["-t", "-e", "no", "-f", "active,ssid", "dev", "wifi"],
+            )?;
             out.stdout
                 .lines()
-                .find_map(|l| l.strip_prefix("yes:").map(|s| s.replace("\\:", ":")))
+                .find_map(|l| l.strip_prefix("yes:").map(str::to_owned))
         }
         Os::Windows => {
             let out = ctx.query("netsh", &["wlan", "show", "interfaces"])?;
@@ -145,6 +148,9 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
             "nmcli",
             &[
                 "-s",
+                // Else nmcli puts a backslash before each `:` and `\`.
+                "-e",
+                "no",
                 "-g",
                 "802-11-wireless-security.psk",
                 "connection",
@@ -248,6 +254,20 @@ mod tests {
         t.runner.answer("nmcli", &["-s"], Output::ok("hunter2\n"));
         assert_eq!(odd(&mut t, &[]), Exit::Done);
         assert!(t.output().contains("hunter2"));
+    }
+
+    #[test]
+    fn nmcli_gives_the_name_and_the_password_with_no_escapes() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner
+            .answer("nmcli", &["-t"], Output::ok("yes:a:b\\c\n"));
+        t.runner.answer("nmcli", &["-s"], Output::ok("d:e\\f\n"));
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        for call in t.runner.calls() {
+            assert!(call.windows(2).any(|w| w == ["-e", "no"]), "{call:?}");
+        }
+        assert!(t.output().contains("a:b\\c\n"), "{}", t.output());
+        assert!(t.output().contains("d:e\\f\n"), "{}", t.output());
     }
 
     #[test]
