@@ -107,7 +107,13 @@ fn current(ctx: &Ctx<'_>) -> Result<Option<String>> {
                 return Ok(None);
             };
             let summary = ctx.query("ipconfig", &["getsummary", &device])?;
-            field(&summary.stdout, "SSID")
+            let name = field(&summary.stdout, "SSID");
+            if name.as_deref().map(str::trim) == Some("<redacted>") {
+                bail!(
+                    "macOS hides the name of the current network. Name it: odd wifi-pass <network>"
+                );
+            }
+            name
         }
         Os::Linux => {
             let out = ctx.query("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"])?;
@@ -220,6 +226,18 @@ mod tests {
             .find(|c| c[0] == "security")
             .unwrap();
         assert!(sec.windows(2).any(|w| w == ["-a", "Home Net"]), "{sec:?}");
+    }
+
+    #[test]
+    fn macos_that_hides_the_name_asks_for_it() {
+        let mut t = TestCtx::new(Os::MacOs);
+        let ports = Output::ok("Hardware Port: Wi-Fi\nDevice: en0\n");
+        t.runner.answer("networksetup", &[], ports);
+        t.runner
+            .answer("ipconfig", &[], Output::ok("  SSID : <redacted>\n"));
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(t.output().contains("macOS hides"), "{}", t.output());
+        assert!(!t.runner.calls().iter().any(|c| c[0] == "security"));
     }
 
     #[test]
