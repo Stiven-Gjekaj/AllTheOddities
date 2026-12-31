@@ -288,18 +288,13 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
             }
         }
         Setting::Sysctl { key, on } => {
+            let Some(value) = before else {
+                bail!("this kernel has no value {key}");
+            };
             let path = ctx.sys_path(SYSCTL_FILE);
-            let old = std::fs::read_to_string(&path).ok();
+            let old = state::read_text(&path)?;
             let text =
                 format!("# odd tweaks. odd tweaks --undo removes this file.\n{key} = {on}\n");
-            state::record(
-                ctx,
-                NAME,
-                Undo::Run {
-                    program: "sysctl".into(),
-                    args: vec!["--system".into()],
-                },
-            )?;
             state::record(
                 ctx,
                 NAME,
@@ -310,7 +305,20 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
                 },
             )?;
             ctx.write_file(&path, &text)?;
-            ctx.change("sysctl", &["--system"])?;
+            let file = path.to_string_lossy().into_owned();
+            // The kernel keeps a value when its file goes, so undo sets it.
+            let undo = vec!["-w".into(), format!("{key}={value}")];
+            let query = ["sysctl", "-n", key];
+            state::change_value(ctx, NAME, &query, ("sysctl", undo), &mut |ctx| {
+                let out = ctx.change("sysctl", &["-p", &file])?;
+                if !out.success() {
+                    bail!("sysctl -p {file} failed: {}", out.reason());
+                }
+                Ok(())
+            })?;
+            if !ctx.dry_run && !is_good(s, read(ctx, s)?.as_deref()) {
+                bail!("the kernel did not take {key} = {on}");
+            }
         }
     }
     Ok(())
@@ -573,19 +581,51 @@ mod tests {
         );
     }
 
+    /// Linux with a limit of 8192, which the apply makes 524288. The apply
+    /// reads the value three times before the change.
+    fn linux() -> TestCtx {
+        let t = TestCtx::new(Os::Linux);
+        t.runner.answer("sysctl", &["-n"], Output::ok("524288\n"));
+        for _ in 0..3 {
+            t.runner
+                .answer_once("sysctl", &["-n"], Output::ok("8192\n"));
+        }
+        t.runner.answer("sysctl", &["-p"], Output::ok(""));
+        t.runner.answer("sysctl", &["-w"], Output::ok(""));
+        t
+    }
+
     #[test]
     fn linux_writes_the_sysctl_file() {
-        let mut t = TestCtx::new(Os::Linux);
-        t.runner.answer("sysctl", &["-n"], Output::ok("8192\n"));
-        t.runner.answer("sysctl", &["--system"], Output::ok(""));
+        let mut t = linux();
         assert_eq!(odd(&mut t, &["apply"]), Exit::Done);
         let text = std::fs::read_to_string(t.sys("/etc/sysctl.d/90-odd.conf")).unwrap();
         assert!(
             text.contains("fs.inotify.max_user_watches = 524288"),
             "{text}"
         );
-        odd(&mut t, &["--undo"]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!t.sys("/etc/sysctl.d/90-odd.conf").exists());
+        let set = ["sysctl", "-w", "fs.inotify.max_user_watches=8192"];
+        assert!(t.runner.calls().contains(&set.map(String::from).to_vec()));
+    }
+
+    #[test]
+    fn a_kernel_value_that_did_not_change_is_a_failure() {
+        let mut t = linux();
+        let denied = Output::fail(1, "permission denied");
+        t.runner.answer("sysctl", &["-p"], denied);
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Failed);
+        assert!(!t.output().contains(" is on."), "{}", t.output());
+
+        let mut t = linux();
+        t.runner.answer("sysctl", &["-n"], Output::ok("8192\n"));
+        for _ in 0..3 {
+            t.runner
+                .answer_once("sysctl", &["-n"], Output::ok("8192\n"));
+        }
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Failed);
+        assert!(t.output().contains("did not take"), "{}", t.output());
     }
 
     #[test]
