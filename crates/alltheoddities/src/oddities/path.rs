@@ -35,6 +35,15 @@ impl Oddity for Path {
                 ),
         )
         .subcommand(
+            Command::new("remove")
+                .about("Take out a directory that odd added")
+                .arg(
+                    Arg::new("dir")
+                        .required(true)
+                        .help("The full path of the directory"),
+                ),
+        )
+        .subcommand(
             Command::new("list")
                 .about("List each entry of PATH, and mark repeats and missing ones"),
         )
@@ -49,12 +58,22 @@ impl Oddity for Path {
                 add(dir, ctx)?;
                 Ok(Exit::Done)
             }
+            Some(("remove", a)) => {
+                let dir = a
+                    .get_one::<String>("dir")
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                self.remove(dir, ctx)?;
+                Ok(Exit::Done)
+            }
             Some(("list", _)) => {
                 list(ctx);
                 Ok(Exit::Done)
             }
             _ => {
-                ctx.say("Give a command: odd path add <dir>, or odd path list.");
+                ctx.say(
+                    "Give a command: odd path add <dir>, odd path remove <dir>, or odd path list.",
+                );
                 Ok(Exit::Usage)
             }
         }
@@ -65,6 +84,34 @@ impl Oddity for Path {
             "remove-entry" => fish_remove(arg, ctx),
             _ => bail!("odd path has no undo step named {action}"),
         }
+    }
+}
+
+impl Path {
+    /// Takes out a directory that `odd` added, and keeps the others.
+    fn remove(&self, dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        let os = ctx.host.os;
+        let same = |e: &str| same_entry(e, dir, os);
+        // Windows and fish have a step for each directory.
+        let mut call =
+            |action: &str, arg: &str, ctx: &mut Ctx<'_>| self.undo_call(action, arg, ctx);
+        let steps = state::undo_some(ctx, NAME, &mut call, &|s: &Undo| {
+            matches!(s, Undo::Call { arg, .. }
+                if same(arg) || (os != Os::Windows && *arg == fish_form(dir)))
+        })?;
+        let lines = os != Os::Windows
+            && crate::profile::edit_blocks(ctx, NAME, &|body: &str| {
+                let keep = |l: &&str| !line_dir(l).is_some_and(|d| same(&d));
+                body.lines().filter(keep).collect::<Vec<_>>().join("\n")
+            })?;
+        if steps == 0 && !lines {
+            ctx.say(&format!("odd did not add {dir}, so it changes nothing."));
+        } else {
+            ctx.done(&format!(
+                "odd took {dir} out. A new shell or window does not have it."
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -648,6 +695,60 @@ mod tests {
         assert!(t.output().contains(r"C:\Tools"), "{}", t.output());
         assert_eq!(odd(&mut t, &["path", "add", r"C:\tools"]), Exit::Done);
         assert!(t.output().contains("already on PATH"), "{}", t.output());
+    }
+
+    #[test]
+    fn remove_takes_out_one_dir_and_then_the_block() {
+        let mut t = unix("/bin/zsh");
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(t.home().join(".zprofile"), "# mine\n").unwrap();
+        odd(&mut t, &["path", "add", "/opt/$x"]);
+        odd(&mut t, &["path", "add", "/opt/y"]);
+        let read = |t: &TestCtx| std::fs::read_to_string(t.home().join(".zprofile")).unwrap();
+        assert_eq!(odd(&mut t, &["path", "remove", "/opt/$x/"]), Exit::Done);
+        let text = read(&t);
+        assert!(!text.contains("$x") && text.contains("/opt/y"), "{text}");
+        odd(&mut t, &["path", "remove", "/opt/y", "--dry-run"]);
+        assert_eq!(read(&t), text);
+        odd(&mut t, &["path", "remove", "/opt/y"]);
+        assert_eq!(read(&t), "# mine\n");
+        assert!(!t.home().join(".profile").exists());
+    }
+
+    #[test]
+    fn remove_of_a_dir_of_the_person_changes_nothing() {
+        let mut t = unix("/bin/bash");
+        assert_eq!(odd(&mut t, &["path", "remove", "/usr/bin"]), Exit::Done);
+        assert!(t.output().contains("did not add"), "{}", t.output());
+        let mut t = windows();
+        assert_eq!(odd(&mut t, &["path", "remove", r"C:\Tools"]), Exit::Done);
+        assert!(t.output().contains("did not add"), "{}", t.output());
+        assert!(written(&t).is_empty());
+    }
+
+    #[test]
+    fn windows_remove_takes_out_one_entry_and_its_step() {
+        let mut t = windows();
+        odd(&mut t, &["path", "add", r"C:\Odd"]);
+        user_path(&t, &format!(r"{USER_PATH};C:\Odd"));
+        odd(&mut t, &["path", "add", r"C:\Two"]);
+        user_path(&t, &format!(r"{USER_PATH};C:\Odd;C:\Two"));
+        assert_eq!(odd(&mut t, &["path", "remove", "c:/odd/"]), Exit::Done);
+        assert_eq!(*written(&t).last().unwrap(), format!(r"{USER_PATH};C:\Two"));
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_remove_takes_out_one_dir() {
+        let mut t = unix("/usr/bin/fish");
+        t.runner.answer("fish", &[], Output::ok(""));
+        let dir = t.dir.path().to_string_lossy().into_owned();
+        odd(&mut t, &["path", "add", &dir]);
+        let again = format!("{dir}/.//");
+        assert_eq!(odd(&mut t, &["path", "remove", &again]), Exit::Done);
+        assert!(t.runner.calls()[1][2].contains("set -U fish_user_paths $keep"));
+        assert!(state::steps(&t.ctx(), NAME).unwrap().is_empty());
     }
 
     #[test]
