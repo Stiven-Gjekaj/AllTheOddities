@@ -227,14 +227,6 @@ pub fn windows_line(args: &[String]) -> String {
         .join(" ")
 }
 
-fn ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
-    let out = ctx.change(program, args)?;
-    if !out.success() {
-        bail!("{program} failed: {}", out.reason());
-    }
-    Ok(())
-}
-
 fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     state::record(
         ctx,
@@ -294,7 +286,7 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             // Undo runs newest first: unload, then delete the file.
             write_new(ctx, &path, &text)?;
             undo_run(ctx, "launchctl", &["unload", "-w", &p])?;
-            ok(ctx, "launchctl", &["load", "-w", &p])?;
+            ctx.change_ok("launchctl", &["load", "-w", &p])?;
             // `launchctl load` can fail with exit code 0.
             let label = format!("com.odd.{name}");
             if !ctx.dry_run && !ctx.query("launchctl", &["list", &label])?.success() {
@@ -313,14 +305,14 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             undo_run(ctx, "systemctl", &["--user", "daemon-reload"])?;
             write_new(ctx, &path, &text)?;
             undo_run(ctx, "systemctl", &["--user", "disable", "--now", &unit])?;
-            ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
+            ctx.change_ok("systemctl", &["--user", "daemon-reload"])?;
             if old == Entry::Odd {
                 // `enable --now` keeps an old command that runs. With both, a
                 // command that ended starts two times.
-                ok(ctx, "systemctl", &["--user", "enable", &unit])?;
-                ok(ctx, "systemctl", &["--user", "restart", &unit])?;
+                ctx.change_ok("systemctl", &["--user", "enable", &unit])?;
+                ctx.change_ok("systemctl", &["--user", "restart", &unit])?;
             } else {
-                ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
+                ctx.change_ok("systemctl", &["--user", "enable", "--now", &unit])?;
             }
         }
         Os::Windows => {
@@ -384,11 +376,11 @@ fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
             stop(ctx, name, "systemctl", &disable)?;
             ctx.remove_file(&unit_path(ctx, name))?;
             forget(ctx, name)?;
-            ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
+            ctx.change_ok("systemctl", &["--user", "daemon-reload"])?;
         }
         Os::Windows => {
             let value = format!("odd-{name}");
-            ok(ctx, "reg", &["delete", RUN_KEY, "/v", &value, "/f"])?;
+            ctx.change_ok("reg", &["delete", RUN_KEY, "/v", &value, "/f"])?;
             forget(ctx, name)?;
         }
     }

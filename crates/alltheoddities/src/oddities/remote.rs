@@ -48,12 +48,12 @@ impl Oddity for Remote {
                     args: vec!["unload".into(), "-w".into(), MAC_PLIST.into()],
                 };
                 state::record(ctx, NAME, undo.clone())?;
-                ok(ctx, "launchctl", &["load", "-w", MAC_PLIST])?;
+                ctx.change_ok("launchctl", &["load", "-w", MAC_PLIST])?;
                 // launchctl load can print an error and still give a success.
                 if !ctx.dry_run && !mac_is_on(ctx)? {
                     // The person can turn it on by hand now, and undo must not
                     // turn that off. So go back at once.
-                    ok(ctx, "launchctl", &["unload", "-w", MAC_PLIST])?;
+                    ctx.change_ok("launchctl", &["unload", "-w", MAC_PLIST])?;
                     state::forget(ctx, NAME, &|s| *s == undo)?;
                     bail!(
                         "macOS did not turn on Screen Sharing. Turn it on in System Settings > General > Sharing > Screen Sharing"
@@ -88,7 +88,7 @@ impl Oddity for Remote {
                     state::change_value(ctx, NAME, &query, undo, &mut |ctx| {
                         let on = command("Enable");
                         let on: Vec<&str> = on.iter().map(String::as_str).collect();
-                        ok(ctx, "powershell", &on)
+                        ctx.change_ok("powershell", &on)
                     })?;
                 }
                 ctx.done(
@@ -105,7 +105,7 @@ impl Oddity for Remote {
                         args: vec!["rdp".into(), "disable".into()],
                     };
                     state::record(ctx, NAME, undo.clone())?;
-                    if let Err(why) = ok(ctx, "grdctl", &["rdp", "enable"]) {
+                    if let Err(why) = ctx.change_ok("grdctl", &["rdp", "enable"]) {
                         state::forget(ctx, NAME, &|s| *s == undo)?;
                         return Err(why);
                     }
@@ -133,14 +133,6 @@ fn rdp_is_on(status: &str) -> bool {
         .skip_while(|l| *l != "RDP:")
         .find_map(|l| l.strip_prefix("Status:"))
         .is_some_and(|s| s.trim() == "enabled")
-}
-
-fn ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
-    let out = ctx.change(program, args)?;
-    if !out.success() {
-        bail!("{program} failed: {}", out.reason());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

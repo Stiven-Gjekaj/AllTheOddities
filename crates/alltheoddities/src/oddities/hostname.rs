@@ -1,6 +1,6 @@
 //! `odd hostname`: set the name of the computer in each place that the host keeps it.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Arg, ArgMatches, Command};
 
 use crate::ctx::Ctx;
@@ -72,14 +72,6 @@ pub fn check(name: &str, os: Os) -> Result<(), String> {
     Ok(())
 }
 
-fn ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
-    let out = ctx.change(program, args)?;
-    if !out.success() {
-        bail!("{program} failed: {}", out.reason());
-    }
-    Ok(())
-}
-
 fn first_line(ctx: &Ctx<'_>, program: &str, args: &[&str]) -> Option<String> {
     let out = ctx.query(program, args).ok()?;
     let line = out.stdout.lines().next()?.trim().to_owned();
@@ -109,7 +101,7 @@ fn show(ctx: &mut Ctx<'_>) -> Result<()> {
 
 fn macos(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     for key in MAC_KEYS {
-        let mut set = |ctx: &mut Ctx<'_>| ok(ctx, "scutil", &["--set", key, name]);
+        let mut set = |ctx: &mut Ctx<'_>| ctx.change_ok("scutil", &["--set", key, name]);
         let get = ["scutil", "--get", key];
         match first_line(ctx, get[0], &get[1..]) {
             Some(old) => {
@@ -134,7 +126,8 @@ fn linux(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     // "Ann's Laptop", and undo could not bring it back.
     let set = |name: &str| ["set-hostname", "--static", "--transient", name].map(String::from);
     let new = set(name);
-    let mut change = |ctx: &mut Ctx<'_>| ok(ctx, "hostnamectl", &new.each_ref().map(|a| &a[..]));
+    let mut change =
+        |ctx: &mut Ctx<'_>| ctx.change_ok("hostnamectl", &new.each_ref().map(|a| &a[..]));
     // An empty name takes the static name away, as it was before.
     let undo = set(old.as_deref().unwrap_or_default()).to_vec();
     let undo = ("hostnamectl", undo);
@@ -192,7 +185,7 @@ fn windows(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     }
     let args = rename(name);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    ok(ctx, "powershell", &refs)?;
+    ctx.change_ok("powershell", &refs)?;
     ctx.done(&format!("The computer is {name} after the next restart."));
     Ok(())
 }

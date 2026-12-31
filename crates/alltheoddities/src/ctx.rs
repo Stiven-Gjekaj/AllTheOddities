@@ -179,6 +179,15 @@ impl Ctx<'_> {
         self.runner.run(program, args)
     }
 
+    /// As [`Ctx::change`], but a command that fails is an error with its reason.
+    pub fn change_ok(&mut self, program: &str, args: &[&str]) -> Result<()> {
+        let out = self.change(program, args)?;
+        if !out.success() {
+            bail!("{program} failed: {}", out.reason());
+        }
+        Ok(())
+    }
+
     /// Runs a command that changes the host on the terminal of the person,
     /// so it can ask its own questions. In dry-run it prints the command.
     pub fn interactive(&mut self, program: &str, args: &[&str]) -> Result<i32> {

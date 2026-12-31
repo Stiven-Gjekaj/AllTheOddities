@@ -355,11 +355,7 @@ fn run(ctx: &Ctx<'_>, (program, args): &Line) -> Result<String> {
 /// Runs a command that changes the host.
 fn change(ctx: &mut Ctx<'_>, (program, args): &Line) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = ctx.change(program, &args)?;
-    if !out.success() {
-        bail!("{program} failed: {}", out.reason());
-    }
-    Ok(())
+    ctx.change_ok(program, &args)
 }
 
 fn nmcli_modify(conn: &str, dns: &str, ignore: &str) -> Line {

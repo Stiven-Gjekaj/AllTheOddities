@@ -163,7 +163,7 @@ fn protect(ctx: &mut Ctx<'_>, path: &Path) -> Result<()> {
         if ctx.is_admin {
             // The SIDs of Administrators and SYSTEM. A name such as
             // "Administrators" changes with the language of Windows.
-            let out = ctx.change(
+            ctx.change_ok(
                 "icacls",
                 &[
                     &p,
@@ -174,9 +174,6 @@ fn protect(ctx: &mut Ctx<'_>, path: &Path) -> Result<()> {
                     "*S-1-5-18:F",
                 ],
             )?;
-            if !out.success() {
-                bail!("icacls failed: {}", out.reason());
-            }
         }
         return Ok(());
     }

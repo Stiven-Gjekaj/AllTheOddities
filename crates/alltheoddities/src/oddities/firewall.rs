@@ -126,11 +126,7 @@ fn warn_ssh(ctx: &mut Ctx<'_>, spec: &str) {
 
 fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[String]) -> Result<()> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = ctx.change(program, &refs)?;
-    if !out.success() {
-        bail!("{program} failed: {}", out.reason());
-    }
-    Ok(())
+    ctx.change_ok(program, &refs)
 }
 
 /// Opens a port, and records how to close it. A rule that is there already

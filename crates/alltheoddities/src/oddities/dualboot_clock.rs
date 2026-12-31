@@ -1,7 +1,7 @@
 //! `odd dualboot-clock`: stop the clock from jumping between Windows and Linux
 //! on one computer.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
@@ -70,11 +70,7 @@ impl Oddity for DualbootClock {
                 let undo = ("timedatectl", undo);
                 state::change_value(ctx, NAME, &query, undo, &mut |ctx| {
                     // With no --adjust-system-clock, only the hardware clock moves.
-                    let out = ctx.change("timedatectl", &["set-local-rtc", "1"])?;
-                    if !out.success() {
-                        bail!("timedatectl failed: {}", out.reason());
-                    }
-                    Ok(())
+                    ctx.change_ok("timedatectl", &["set-local-rtc", "1"])
                 })?;
                 ctx.done("Linux keeps local time in the hardware clock, as Windows does.");
             }
