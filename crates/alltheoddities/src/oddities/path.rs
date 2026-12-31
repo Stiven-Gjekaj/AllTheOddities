@@ -110,7 +110,7 @@ fn separator(os: Os) -> char {
 }
 
 fn entries(ctx: &Ctx<'_>) -> Vec<String> {
-    let path = ctx.env.get("PATH").map(String::as_str).unwrap_or("");
+    let path = ctx.var("PATH").unwrap_or("");
     path.split(separator(ctx.host.os))
         .filter(|e| !e.is_empty())
         .map(str::to_owned)
@@ -572,6 +572,16 @@ mod tests {
         user_path(&t, "C:\\Tools;;");
         assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
         assert_eq!(written(&t).len(), 1);
+    }
+
+    #[test]
+    fn windows_names_the_variable_path() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.env.insert("Path".into(), r"C:\Windows;C:\Tools".into());
+        odd(&mut t, &["path", "list"]);
+        assert!(t.output().contains(r"C:\Tools"), "{}", t.output());
+        assert_eq!(odd(&mut t, &["path", "add", r"C:\tools"]), Exit::Done);
+        assert!(t.output().contains("already on PATH"), "{}", t.output());
     }
 
     #[test]
