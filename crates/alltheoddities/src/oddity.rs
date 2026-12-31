@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
+use crate::state::Undo;
 
 /// What a release promises about an oddity. docs/releasing.md gives the rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,6 +57,11 @@ pub trait Oddity: Sync {
     /// Reverts one `Undo::Call` step that this oddity recorded.
     fn undo_call(&self, action: &str, _arg: &str, _ctx: &mut Ctx<'_>) -> anyhow::Result<()> {
         anyhow::bail!("odd {} has no undo step named {action}", self.name())
+    }
+    /// The reason why undo keeps a step, when `skipped` has the newer steps
+    /// that undo could not revert. None reverts the step.
+    fn keep_step(&self, _step: &Undo, _skipped: &[Undo]) -> Option<String> {
+        None
     }
 }
 
@@ -181,7 +187,8 @@ fn run_undo(oddity: &dyn Oddity, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
         return needs_admin(name, args, ctx);
     }
     let mut call = |action: &str, arg: &str, ctx: &mut Ctx<'_>| oddity.undo_call(action, arg, ctx);
-    let report = match crate::state::undo(ctx, name, &mut call) {
+    let keep = |step: &Undo, skipped: &[Undo]| oddity.keep_step(step, skipped);
+    let report = match crate::state::undo_with(ctx, name, &mut call, &keep) {
         Ok(r) => r,
         Err(e) => {
             ctx.say(&format!("odd {name}: {e:#}"));

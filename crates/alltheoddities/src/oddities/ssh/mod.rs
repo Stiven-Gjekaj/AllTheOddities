@@ -19,6 +19,7 @@ use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
 use crate::oddity::Oddity;
+use crate::state::Undo;
 
 pub const NAME: &str = "ssh";
 
@@ -109,6 +110,11 @@ impl Oddity for Ssh {
     }
     fn needs_admin(&self, m: &ArgMatches, _ctx: &Ctx<'_>) -> bool {
         m.get_flag("in") || m.get_flag("tailscale")
+    }
+    fn keep_step(&self, step: &Undo, skipped: &[Undo]) -> Option<String> {
+        let changes = |step: &Undo, name: &str| matches!(step, Undo::RestoreFile { path, .. } if path.to_string_lossy().contains(name));
+        (changes(step, "authorized_keys") && skipped.iter().any(|s| changes(s, "sshd_config")))
+            .then(|| "the SSH server takes no password yet, so odd keeps the keys".to_owned())
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         let parts = match Parts::from_flags(m) {
@@ -286,5 +292,32 @@ mod tests {
         t.is_admin = false;
         assert_eq!(odd(&mut t, &["--in"]), Exit::NeedsAdmin);
         assert!(t.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn undo_keeps_the_keys_while_passwords_stay_off() {
+        use crate::state::{Undo, record, sha256_hex};
+        let mut t = linux_server_on();
+        t.runner.answer("systemctl", &[], Output::ok(""));
+        let keys = t.home().join(".ssh/authorized_keys");
+        let drop_in = t.sys("/etc/ssh/sshd_config.d/00-odd.conf");
+        for path in [&keys, &drop_in] {
+            t.ctx().write_file(path, "odd").unwrap();
+            let step = Undo::RestoreFile {
+                path: path.clone(),
+                before: None,
+                after_sha256: sha256_hex(b"odd"),
+            };
+            record(&mut t.ctx(), "ssh", step).unwrap();
+        }
+        // The person changed the file, so undo skips it.
+        std::fs::write(&drop_in, "odd and more").unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(keys.exists() && drop_in.exists());
+        assert!(t.output().contains("no password"), "{}", t.output());
+
+        std::fs::write(&drop_in, "odd").unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!keys.exists() && !drop_in.exists());
     }
 }

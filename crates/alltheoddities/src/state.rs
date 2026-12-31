@@ -287,12 +287,27 @@ pub fn undo(
     oddity: &str,
     call: &mut dyn FnMut(&str, &str, &mut Ctx<'_>) -> Result<()>,
 ) -> Result<UndoReport> {
+    undo_with(ctx, oddity, call, &|_: &Undo, _: &[Undo]| None)
+}
+
+/// As [`undo`]. `keep` gets a step and the newer steps that undo skipped. It
+/// gives the reason to skip this step too, or none.
+pub fn undo_with(
+    ctx: &mut Ctx<'_>,
+    oddity: &str,
+    call: &mut dyn FnMut(&str, &str, &mut Ctx<'_>) -> Result<()>,
+    keep: &dyn Fn(&Undo, &[Undo]) -> Option<String>,
+) -> Result<UndoReport> {
     let path = path_of(ctx, oddity);
     let file = load(&path, oddity)?;
     let mut report = UndoReport::default();
     let mut kept = Vec::new();
     for step in file.steps.iter().rev() {
-        match undo_one(ctx, step, call) {
+        let done = match keep(step, &kept) {
+            Some(why) => Err(anyhow::anyhow!(why)),
+            None => undo_one(ctx, step, call),
+        };
+        match done {
             Ok(()) => report.undone.push(step.describe()),
             Err(why) => {
                 report.skipped.push(format!("{}: {why:#}", step.describe()));
