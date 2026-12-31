@@ -152,27 +152,29 @@ fn commands(kind: Kind, port: u16, proto: &str) -> (Steps, Steps) {
             vec![v("ufw", &["allow", &spec])],
             vec![v("ufw", &["delete", "allow", &spec])],
         ),
+        // The rules of now and the permanent rules are two sets. A reload
+        // would copy one to the other, and drop each rule that is only for now.
         Kind::Firewalld => (
             vec![
                 v(
                     "firewall-cmd",
                     &["--permanent", &format!("--add-port={spec}")],
                 ),
-                v("firewall-cmd", &["--reload"]),
+                v("firewall-cmd", &[&format!("--add-port={spec}")]),
             ],
             vec![
                 v(
                     "firewall-cmd",
                     &["--permanent", &format!("--remove-port={spec}")],
                 ),
-                v("firewall-cmd", &["--reload"]),
+                v("firewall-cmd", &[&format!("--remove-port={spec}")]),
             ],
         ),
     }
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<()> {
-    let ports: Vec<String> = state::steps(ctx, NAME)?
+    let mut ports: Vec<String> = state::steps(ctx, NAME)?
         .into_iter()
         .filter_map(|s| match s {
             Undo::Run { args, .. } => args.iter().find_map(|a| {
@@ -187,6 +189,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
             _ => None,
         })
         .collect();
+    ports.dedup();
     if ports.is_empty() {
         ctx.say("odd firewall has opened no port.");
     }
@@ -283,7 +286,20 @@ mod tests {
             &t,
             &["firewall-cmd", "--permanent", "--add-port=8080/tcp"]
         ));
-        assert!(ran(&t, &["firewall-cmd", "--reload"]));
+        assert!(ran(&t, &["firewall-cmd", "--add-port=8080/tcp"]));
+    }
+
+    #[test]
+    fn firewalld_keeps_the_rules_that_are_only_for_now() {
+        let mut t = linux(false, true);
+        odd(&mut t, &["open", "8080"]);
+        odd(&mut t, &["--undo"]);
+        assert!(ran(
+            &t,
+            &["firewall-cmd", "--permanent", "--remove-port=8080/tcp"]
+        ));
+        assert!(ran(&t, &["firewall-cmd", "--remove-port=8080/tcp"]));
+        assert!(!ran(&t, &["firewall-cmd", "--reload"]));
     }
 
     #[test]
