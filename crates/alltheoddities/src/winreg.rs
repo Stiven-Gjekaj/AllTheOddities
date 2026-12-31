@@ -124,7 +124,28 @@ pub fn set(
     kind: &str,
     data: &str,
 ) -> Result<()> {
-    let Undo::Run { program, args } = undo_step(key, name, read(ctx, key, name)?) else {
+    let mut before = read(ctx, key, name)?;
+    // The answer of reg.exe has a `?` or another letter for a letter that the
+    // code page does not have, so it is not a text to put back.
+    if before
+        .as_ref()
+        .is_some_and(|(_, d)| !d.is_ascii() || d.contains('?'))
+    {
+        before = read_exact(ctx, key, name)?;
+    }
+    set_from(ctx, oddity, key, name, before, (kind, data))
+}
+
+/// As [`set`], when the caller has the value before from [`read_exact`].
+pub fn set_from(
+    ctx: &mut Ctx<'_>,
+    oddity: &str,
+    key: &str,
+    name: &str,
+    before: Option<(String, String)>,
+    (kind, data): (&str, &str),
+) -> Result<()> {
+    let Undo::Run { program, args } = undo_step(key, name, before) else {
         bail!("no undo step for {key} {name}");
     };
     let query = ["reg", "query", key, "/v", name];
@@ -366,6 +387,23 @@ mod tests {
         let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
         crate::state::undo(&mut t.ctx(), "x", &mut call).unwrap();
         t.runner.calls().into_iter().map(|c| c[1].clone()).collect()
+    }
+
+    #[test]
+    fn undo_of_set_puts_back_each_letter() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer("reg", &["add"], Output::ok(""));
+        let get = ["query", "HKCU\\X", "/v", "V"];
+        for _ in 0..2 {
+            t.runner.answer_once("reg", &get, query("Jos\u{fffd}"));
+        }
+        t.runner.answer("reg", &get, query("odd"));
+        t.runner
+            .answer("powershell", &[], exact("String", "Jos\u{e9}"));
+        set(&mut t.ctx(), "x", "HKCU\\X", "V", "REG_SZ", "odd").unwrap();
+        let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
+        crate::state::undo(&mut t.ctx(), "x", &mut call).unwrap();
+        assert_eq!(t.runner.calls().last().unwrap()[8], "Jos\u{e9}");
     }
 
     #[test]
