@@ -166,7 +166,7 @@ fn slashes(p: &std::path::Path) -> String {
 
 /// Writes a whole file and records how to put back the text before it.
 fn write_recorded(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
-    let before = std::fs::read_to_string(path).ok();
+    let before = state::read_text(path)?;
     if before.as_deref() == Some(text) {
         return Ok(());
     }
@@ -242,7 +242,7 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
             quote(&slashes(&signers)),
         ));
         let line = format!("{email} namespaces=\"git\" {}", key.trim());
-        let old = std::fs::read_to_string(&signers).unwrap_or_default();
+        let old = state::read_text(&signers)?.unwrap_or_default();
         if !old.lines().any(|l| l.trim() == line) {
             let mut new = old.clone();
             if !new.is_empty() && !new.ends_with('\n') {
@@ -472,6 +472,17 @@ mod tests {
     }
 
     #[test]
+    fn a_gitconfig_that_is_not_utf8_stops_before_the_first_write() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(t.home().join(".gitconfig"), b"# Jos\xe9\n").unwrap();
+        let args = ["add", &a, "--name", "A", "--email", "a@x"];
+        assert_eq!(odd(&mut t, &args), Exit::Failed);
+        assert!(!t.home().join(".gitconfig-a").exists());
+    }
+
+    #[test]
     fn a_value_with_a_quote_is_escaped() {
         let mut t = TestCtx::new(Os::Linux);
         let a = folder(&t, "a");
@@ -594,6 +605,21 @@ mod tests {
             read(&t, ".ssh/allowed_signers"),
             "a@x namespaces=\"git\" ssh-ed25519 AAAA me\n"
         );
+    }
+
+    #[test]
+    fn signers_that_are_not_utf8_stop_before_the_first_write() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        let ssh = t.home().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA me\n").unwrap();
+        let old = b"# Jos\xe9\njose@x ssh-ed25519 BBBB\n";
+        std::fs::write(ssh.join("allowed_signers"), old).unwrap();
+        let args = ["add", &a, "--name", "A", "--email", "a@x", "--sign"];
+        assert_eq!(odd(&mut t, &args), Exit::Failed);
+        assert_eq!(std::fs::read(ssh.join("allowed_signers")).unwrap(), old);
+        assert!(!t.home().join(".gitconfig-a").exists());
     }
 
     #[test]
