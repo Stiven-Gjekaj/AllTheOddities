@@ -101,9 +101,18 @@ fn unpack(ctx: &mut Ctx<'_>, archive: &Path, work: &Path) -> Result<PathBuf> {
         archive.to_string_lossy().into_owned(),
         dest.to_string_lossy().into_owned(),
     );
-    let out = ctx.change("tar", &["-xf", &a, "-C", &d])?;
+    // The tar of macOS and Windows reads a zip too. GNU tar does not.
+    let zip = ctx.host.os == Os::Linux && a.to_lowercase().ends_with(".zip");
+    if zip && !ctx.runner.on_path("unzip") {
+        bail!("odd needs unzip for {a}. Install the package unzip, and run odd again");
+    }
+    let (program, args) = match zip {
+        true => ("unzip", vec!["-q", "-o", &a, "-d", &d]),
+        false => ("tar", vec!["-xf", &a, "-C", &d]),
+    };
+    let out = ctx.change(program, &args)?;
     if !out.success() {
-        bail!("tar could not unpack {a}: {}", out.reason());
+        bail!("{program} could not unpack {a}: {}", out.reason());
     }
     Ok(dest)
 }
@@ -346,5 +355,21 @@ mod tests {
             assert!(!out.contains("Restart"), "{out}");
             assert!(!t.state_dir().exists());
         }
+    }
+
+    #[test]
+    fn linux_unpacks_a_zip_with_unzip() {
+        let mut t = TestCtx::new(Os::Linux);
+        assert_eq!(odd(&mut t, &["/x/mine.zip"]), Exit::Failed);
+        assert!(t.output().contains("package unzip"), "{}", t.output());
+
+        unpacks(&t, "unzip");
+        t.runner.with_path(&["unzip"]);
+        assert_eq!(odd(&mut t, &["/x/mine.zip"]), Exit::Done);
+        assert!(
+            t.home()
+                .join(".local/share/fonts/Mono-Regular.ttf")
+                .exists()
+        );
     }
 }
