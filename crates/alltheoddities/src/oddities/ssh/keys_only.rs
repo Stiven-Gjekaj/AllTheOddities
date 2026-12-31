@@ -16,12 +16,6 @@ pub const SSHD_UNIX: &str = "/usr/sbin/sshd";
 /// The SSH server of Windows.
 pub const SSHD_WINDOWS: &str = r"C:\Windows\System32\OpenSSH\sshd.exe";
 
-/// The program that makes the host keys, on macOS and Linux.
-const KEYGEN_UNIX: &str = "ssh-keygen";
-/// The program that makes the host keys of Windows, next to its server. The
-/// `ssh-keygen` of PATH can be the one of Git, which writes to another folder.
-const KEYGEN_WINDOWS: &str = r"C:\Windows\System32\OpenSSH\ssh-keygen.exe";
-
 /// The two settings. `ChallengeResponseAuthentication` and not
 /// `KbdInteractiveAuthentication`: Windows 10 has OpenSSH 8.1, which does not
 /// know the new name, and each later version still takes the old one.
@@ -86,10 +80,11 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     }
     ctx.write_file(&path, &new)?;
     if !ctx.dry_run {
-        let sshd = if ctx.host.os == Os::Windows {
-            SSHD_WINDOWS
-        } else {
-            SSHD_UNIX
+        // Win32-OpenSSH of winget is in another folder than the server of
+        // Windows, so ask the service for its program.
+        let sshd = &match ctx.host.os {
+            Os::Windows => super::server::service_program(ctx).unwrap_or(SSHD_WINDOWS.into()),
+            _ => SSHD_UNIX.to_owned(),
         };
         let check = check_syntax(ctx, sshd).and_then(|o| {
             if !o.success() {
@@ -234,12 +229,13 @@ fn check_syntax(ctx: &mut Ctx<'_>, sshd: &str) -> Result<Output> {
     if first.success() || !first.reason().contains("no hostkeys available") {
         return Ok(first);
     }
-    let keygen = if ctx.host.os == Os::Windows {
-        KEYGEN_WINDOWS
-    } else {
-        KEYGEN_UNIX
+    // On Windows, use the program next to the server. The ssh-keygen of PATH
+    // can be the one of Git, which writes to another folder.
+    let keygen = match sshd.rsplit_once('\\') {
+        Some((dir, _)) => format!(r"{dir}\ssh-keygen.exe"),
+        None => "ssh-keygen".into(),
     };
-    let made = ctx.change(keygen, &["-A"])?;
+    let made = ctx.change(&keygen, &["-A"])?;
     if !made.success() {
         bail!("could not make the host keys: {}", made.reason());
     }
@@ -252,6 +248,8 @@ mod tests {
     use super::*;
     use crate::testing::TestCtx;
 
+    const KEYGEN_UNIX: &str = "ssh-keygen";
+    const KEYGEN_WINDOWS: &str = r"C:\Windows\System32\OpenSSH\ssh-keygen.exe";
     const WITH_INCLUDE: &str = "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n";
     const WINDOWS: &str = "Port 22\r\nMatch Group administrators\r\n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys\r\n";
 
@@ -266,6 +264,8 @@ mod tests {
         t.runner.answer(SSHD_UNIX, &["-T"], Output::ok(effective));
         t.runner
             .answer(SSHD_WINDOWS, &["-T"], Output::ok(effective));
+        t.runner
+            .answer("sc", &["qc"], Output::fail(1, "no service"));
         t.runner.answer("systemctl", &[], Output::ok(""));
         t.runner.answer("powershell", &[], Output::ok(""));
         t.runner.answer("chown", &[], Output::ok(""));
@@ -493,6 +493,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_checks_with_the_programs_of_the_service() {
+        let own = r"C:\Program Files\OpenSSH\sshd.exe";
+        let keygen = r"C:\Program Files\OpenSSH\ssh-keygen.exe";
+        let mut t = host(Os::Windows, WINDOWS);
+        let qc = format!("        BINARY_PATH_NAME   : \"{own}\"\r\n");
+        t.runner.answer("sc", &["qc", "sshd"], Output::ok(&qc));
+        for args in [["-t"], ["-T"]] {
+            let gone = Output::fail(1, "no such program");
+            t.runner.answer(SSHD_WINDOWS, &args, gone);
+            let good = Output::ok("passwordauthentication no\r\n");
+            t.runner.answer(own, &args, good);
+        }
+        t.runner
+            .answer_once(own, &["-t"], Output::fail(1, NO_HOST_KEYS));
+        t.runner.answer(keygen, &["-A"], Output::ok(""));
+        apply(&mut t.ctx(), Ok(1)).unwrap();
+        assert!(t.runner.calls().iter().any(|c| c[0] == keygen));
+    }
+
     const NO_HOST_KEYS: &str = "sshd: no hostkeys available -- exiting.";
 
     #[test]
@@ -506,7 +526,8 @@ mod tests {
                 .answer_once(sshd, &["-t"], Output::fail(1, NO_HOST_KEYS));
             t.runner.answer(keygen, &["-A"], Output::ok(""));
             apply(&mut t.ctx(), Ok(1)).unwrap();
-            let calls = t.runner.calls();
+            let mut calls = t.runner.calls();
+            calls.retain(|c| c[0] != "sc");
             assert_eq!(
                 calls[..3],
                 [vec![sshd, "-t"], vec![keygen, "-A"], vec![sshd, "-t"]]

@@ -142,6 +142,12 @@ fn service_binary(qc: &str) -> Option<&str> {
         .filter(|path| !path.is_empty())
 }
 
+/// The program of the sshd service of Windows, if the service is there.
+pub fn service_program(ctx: &Ctx<'_>) -> Option<String> {
+    let qc = ctx.query("sc", &["qc", "sshd"]).ok()?;
+    service_binary(&qc.stdout).map(str::to_owned)
+}
+
 /// Adds the OpenSSH server of Windows. When Windows cannot add it, as on a
 /// Windows where the feature was removed, winget installs Win32-OpenSSH.
 fn windows_install(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -192,8 +198,7 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
         .query("sc", &["query", "sshd"])
         .is_ok_and(|o| o.success());
     if has_service {
-        let qc = ctx.query("sc", &["qc", "sshd"]).ok();
-        match qc.as_ref().and_then(|o| service_binary(&o.stdout)) {
+        match service_program(ctx) {
             Some(binary) => ctx.say(&format!("The SSH server is there already: {binary}.")),
             None => ctx.say("The SSH server (the sshd service) is there already."),
         }
