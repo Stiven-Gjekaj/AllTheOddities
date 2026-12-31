@@ -91,16 +91,28 @@ pub fn full_folder(folder: &str) -> Result<(String, String)> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "folder".into());
-    let mut s = path.to_string_lossy().into_owned();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        s = rest.to_owned();
-    }
-    // A path of this computer. git takes forward slashes on Windows too.
-    s = s.replace('\\', "/");
+    let Some(path) = path.to_str() else {
+        bail!("the name of the folder {folder} is not UTF-8 text");
+    };
+    let mut s = git_path(path, cfg!(windows));
     if !s.ends_with('/') {
         s.push('/');
     }
     Ok((s, last))
+}
+
+/// A full path as git writes it. git takes forward slashes on Windows too, and
+/// does not know the long form `\\?\` of a path. On the other systems, a `\` is
+/// a character of a name. `windows` follows the computer, and not a test.
+fn git_path(path: &str, windows: bool) -> String {
+    if !windows {
+        return path.to_owned();
+    }
+    let short = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    };
+    short.replace('\\', "/")
 }
 
 /// A value in double quotes, as git reads it.
@@ -109,7 +121,7 @@ fn quote(s: &str) -> String {
 }
 
 fn slashes(p: &std::path::Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+    git_path(&p.to_string_lossy(), cfg!(windows))
 }
 
 /// Writes a whole file and records how to put back the text before it.
@@ -334,6 +346,14 @@ mod tests {
             &["add", &a, "--name", r#"Ann "the" O\Neil"#, "--email", "a@x"],
         );
         assert!(read(&t, ".gitconfig-a").contains(r#"name = "Ann \"the\" O\\Neil""#));
+    }
+
+    #[test]
+    fn git_path_writes_a_share_and_a_drive_of_windows() {
+        assert_eq!(git_path(r"\\?\UNC\nas\work", true), "//nas/work");
+        assert_eq!(git_path(r"\\?\C:\a b", true), "C:/a b");
+        assert_eq!(git_path(r"C:\a", true), "C:/a");
+        assert_eq!(git_path(r"/a\b", false), r"/a\b");
     }
 
     #[test]
