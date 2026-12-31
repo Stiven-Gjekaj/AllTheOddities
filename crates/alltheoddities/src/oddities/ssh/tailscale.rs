@@ -453,7 +453,7 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
         let same = !now.is_empty() && now == before;
         if same || matches!(now.as_str(), "NeedsLogin" | "NoState") {
             for step in &new {
-                state::forget(ctx, NAME, step)?;
+                state::forget(ctx, NAME, &|s| s == step)?;
             }
         }
         bail!("tailscale up failed: {}", out.reason());

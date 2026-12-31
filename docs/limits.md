@@ -91,19 +91,35 @@ What each oddity cannot do on each host, and what the tests do not cover.
 ## odd hostname
 
 - On macOS, a name that was not set before (`HostName` often is not) stays
-  set after undo.
-- On Windows, the new name comes after a restart.
+  set after undo. `odd` says so before the change.
+- On Windows, the new name comes after a restart. Undo before that restart
+  waits for a test on a real computer.
 
 ## odd dns
 
 - On Linux, `odd dns` needs NetworkManager, and sets IPv4 servers only.
 - On Windows, `odd` reads the static servers from the registry key of the
   interface. A VPN that sets its own servers can hide them.
+- On Windows, undo with both IPv4 and IPv6 servers waits for a test on a real
+  computer.
+- The warning about an SSH session does not see each session. Under `sudo` in
+  `tmux` or `screen`, `odd` cannot find it. This is the same for
+  `odd firewall`.
+
+## odd firewall
+
+- `odd` sees only a rule for exactly the port. A service or a range, such as
+  `OpenSSH` in ufw, can keep the port open after `close`.
+- firewalld has one set of rules for now and one for each later start. `odd`
+  changes both, in the default zone only.
 
 ## odd wifi-pass
 
 - On Windows, `odd` reads the English labels of `netsh` (`SSID`,
-  `Key Content`). On Windows in another language, it does not find them.
+  `Key Content`). On Windows in another language, it does not find them, and
+  says so.
+- On macOS, the system can hide the name of the current network. Then give the
+  name: `odd wifi-pass <network>`.
 - On Linux, reading a password can need `sudo`.
 - On Windows, a network name with a space waits for a test: `odd` gives
   `netsh` the argument `name=<network>` in one piece.
@@ -112,6 +128,9 @@ What each oddity cannot do on each host, and what the tests do not cover.
 
 - One file at a time goes in memory before it goes out, so a very large file
   needs as much free memory.
+- It answers 64 connections at the same time, and closes the others.
+- The warning about hidden files looks at the first 10,000 names of the folder.
+- With no default route, `odd` finds no address for the link, and says so.
 - The link uses HTTP, not HTTPS. The token keeps strangers out, but a device
   on the same network can read the traffic.
 
@@ -134,6 +153,7 @@ What each oddity cannot do on each host, and what the tests do not cover.
 
 - Firefox does not read the store of the system. Import `ca.pem` in Firefox,
   or turn on `security.enterprise_roots.enabled`.
+- Chrome on Linux has its own store too. Import `ca.pem` in its settings.
 - The key of the authority is in your home directory. Anybody who reads it
   can make a certificate that this computer trusts. Run `odd devcert --undo`
   when you no longer need it.

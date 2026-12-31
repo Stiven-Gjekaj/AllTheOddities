@@ -116,23 +116,29 @@ fn macos(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
                 let undo = ("scutil", vec!["--set".into(), key.into(), old]);
                 state::change_value(ctx, NAME, &get, undo, &mut set)?;
             }
-            None => set(ctx)?,
+            None => {
+                ctx.say(&format!(
+                    "{key} has no name now. Undo cannot take the new name away."
+                ));
+                set(ctx)?
+            }
         }
     }
-    ctx.say(&format!("The computer is {name}."));
+    ctx.done(&format!("The computer is {name}."));
     Ok(())
 }
 
 fn linux(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     let old = first_line(ctx, "hostnamectl", &["--static"]);
-    let mut set = |ctx: &mut Ctx<'_>| ok(ctx, "hostnamectl", &["set-hostname", name]);
-    match &old {
-        Some(old) => {
-            let undo = ("hostnamectl", vec!["set-hostname".into(), old.clone()]);
-            state::change_value(ctx, NAME, &["hostnamectl", "--static"], undo, &mut set)?;
-        }
-        None => set(ctx)?,
-    }
+    // With no option, hostnamectl also replaces the pretty name, such as
+    // "Ann's Laptop", and undo could not bring it back.
+    let set = |name: &str| ["set-hostname", "--static", "--transient", name].map(String::from);
+    let new = set(name);
+    let mut change = |ctx: &mut Ctx<'_>| ok(ctx, "hostnamectl", &new.each_ref().map(|a| &a[..]));
+    // An empty name takes the static name away, as it was before.
+    let undo = set(old.as_deref().unwrap_or_default()).to_vec();
+    let undo = ("hostnamectl", undo);
+    state::change_value(ctx, NAME, &["hostnamectl", "--static"], undo, &mut change)?;
     // Debian and its family name the computer in /etc/hosts too. An old
     // name there makes sudo wait for a lookup.
     let hosts = ctx.sys_path("/etc/hosts");
@@ -161,7 +167,7 @@ fn linux(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
             ctx.write_file(&hosts, &new)?;
         }
     }
-    ctx.say(&format!("The computer is {name}."));
+    ctx.done(&format!("The computer is {name}."));
     Ok(())
 }
 
@@ -187,7 +193,7 @@ fn windows(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     let args = rename(name);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     ok(ctx, "powershell", &refs)?;
-    ctx.say(&format!("The computer is {name} after the next restart."));
+    ctx.done(&format!("The computer is {name} after the next restart."));
     Ok(())
 }
 
@@ -258,6 +264,58 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&hosts).unwrap(),
             "127.0.0.1 localhost\n127.0.1.1 box old.lan\n10.0.0.2 older\n"
+        );
+    }
+
+    #[test]
+    fn linux_keeps_the_pretty_name() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("hostnamectl", &[], Output::ok("old\n"));
+        odd(&mut t, &["box"]);
+        odd(&mut t, &["--undo"]);
+        let sets: Vec<_> = t
+            .runner
+            .calls()
+            .into_iter()
+            .filter(|c| c[1] == "set-hostname")
+            .collect();
+        let set = |name| {
+            [
+                "hostnamectl",
+                "set-hostname",
+                "--static",
+                "--transient",
+                name,
+            ]
+        };
+        assert_eq!(sets, [set("box"), set("old")]);
+    }
+
+    #[test]
+    fn undo_on_linux_goes_back_to_no_name() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("hostnamectl", &[], Output::ok("\n"));
+        assert_eq!(odd(&mut t, &["box"]), Exit::Done);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = t.runner.calls();
+        let last = calls.iter().rfind(|c| c[1] == "set-hostname").unwrap();
+        assert_eq!(last[2..], ["--static", "--transient", ""]);
+    }
+
+    #[test]
+    fn macos_says_that_undo_cannot_clear_a_name() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.runner.answer("scutil", &[], Output::ok("old\n"));
+        t.runner.answer(
+            "scutil",
+            &["--get", "HostName"],
+            Output::fail(1, "HostName: not set"),
+        );
+        assert_eq!(odd(&mut t, &["studio"]), Exit::Done);
+        assert!(
+            t.output().contains("HostName has no name now"),
+            "{}",
+            t.output()
         );
     }
 

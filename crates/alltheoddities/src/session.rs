@@ -1,60 +1,71 @@
-//! The connection that the person uses to run `odd`.
+//! The SSH session that this run is in, for a warning before a step that can
+//! cut it.
 
 use crate::ctx::Ctx;
 use crate::host::Os;
 
-/// True when the person is connected to this computer with SSH, and each
-/// command goes over that connection. A change to the SSH server, the network
-/// or the firewall can then end it.
-pub fn over_ssh(ctx: &Ctx<'_>) -> bool {
-    if ctx.env.contains_key("SSH_CONNECTION") {
-        return true;
-    }
-    // sudo does not give the variable to odd. So look for the SSH server in
-    // the programs that started odd.
-    if ctx.host.os == Os::Windows || !ctx.env.contains_key("SUDO_USER") {
-        return false;
-    }
-    ctx.query("ps", &["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
-        .is_ok_and(|o| from_server(&o.stdout, std::process::id()))
+/// An SSH session, and its port on this computer when `odd` knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ssh {
+    pub port: Option<u16>,
 }
 
-/// True when a server for SSH started the process `pid`, itself or through
-/// other programs. `ps` has a line for each process: its number, the number of
-/// its parent, and its program.
-fn from_server(ps: &str, pid: u32) -> bool {
-    let parent_of = |pid: u32| {
-        ps.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            (words.next()?.parse() == Ok(pid)).then_some(())?;
-            Some((words.next()?.parse::<u32>().ok()?, words.next()?))
-        })
-    };
-    let mut pid = pid;
-    // The limit stops a loop in the text.
-    for _ in 0..64 {
-        let Some((parent, program)) = parent_of(pid) else {
-            return false;
-        };
-        let name = program.rsplit('/').next().unwrap_or(program);
-        // tailscaled is the server of Tailscale SSH.
-        if name.starts_with("sshd") || name.starts_with("tailscaled") {
-            return true;
-        }
-        pid = parent;
+/// The SSH session of this run. None when the person sits at the computer.
+pub fn ssh(ctx: &Ctx<'_>) -> Option<Ssh> {
+    // The address and port of the client, then those of this computer.
+    if let Some(line) = ctx.env.get("SSH_CONNECTION").filter(|l| !l.is_empty()) {
+        let port = line.split_whitespace().nth(3);
+        return Some(Ssh {
+            port: port.and_then(|p| p.parse().ok()),
+        });
     }
-    false
+    // sudo removes the variable, so look for the server above this process.
+    if ctx.host.os == Os::Windows || !ctx.env.contains_key("SUDO_USER") {
+        return None;
+    }
+    let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="];
+    let table = ctx.query("ps", &args).ok()?;
+    below_server(&table.stdout, std::process::id()).then_some(Ssh { port: None })
 }
 
 /// Says that the next step can end the SSH connection of the person, if there
 /// is one. `what` names the step.
 pub fn warn(ctx: &mut Ctx<'_>, what: &str) {
-    if over_ssh(ctx) {
+    if ssh(ctx).is_some() {
         ctx.say(&format!(
             "Warning: you are connected with SSH, and {what} can end this connection. \
              Make sure that you can reach this computer in another way."
         ));
     }
+}
+
+/// True when the process `pid` has an SSH server above it, in a table with the
+/// number, the parent and the program of each process.
+fn below_server(table: &str, mut pid: u32) -> bool {
+    let rows: std::collections::HashMap<u32, (u32, &str)> = table
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            Some((pid, (words.next()?.parse().ok()?, words.next()?)))
+        })
+        .collect();
+    // A table can have a loop, because the host changes while `ps` reads it.
+    for _ in 0..rows.len() {
+        let Some((parent, program)) = rows.get(&pid) else {
+            return false;
+        };
+        let name = program.rsplit('/').next().unwrap_or(program);
+        // The server of OpenSSH, of small computers, and of Tailscale SSH.
+        if ["sshd", "dropbear", "tailscaled"]
+            .iter()
+            .any(|server| name.starts_with(server))
+        {
+            return true;
+        }
+        pid = *parent;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -64,22 +75,24 @@ mod tests {
     use crate::testing::TestCtx;
 
     #[test]
-    fn the_variable_of_ssh_shows_the_connection() {
+    fn the_variable_gives_the_port() {
         for os in [Os::MacOs, Os::Linux, Os::Windows] {
             let mut t = TestCtx::new(os);
-            assert!(!over_ssh(&t.ctx()));
-            t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
-            assert!(over_ssh(&t.ctx()));
+            assert_eq!(ssh(&t.ctx()), None);
+            let line = "10.0.0.5 50000 10.0.0.2 2222";
+            t.env.insert("SSH_CONNECTION".into(), line.into());
+            assert_eq!(ssh(&t.ctx()), Some(Ssh { port: Some(2222) }));
         }
     }
 
     #[test]
-    fn under_sudo_the_parents_show_the_connection() {
+    fn under_sudo_the_parents_show_the_session() {
         let me = std::process::id();
         for (server, want) in [
             ("/usr/libexec/sshd-session", true),
             ("sshd", true),
             ("sshd: you@pts/0", true),
+            ("dropbear", true),
             ("/usr/sbin/tailscaled", true),
             ("/usr/bin/login", false),
             ("ssh-agent", false),
@@ -91,9 +104,13 @@ mod tests {
                  {me}    80 odd\n   90     1 sshd\n"
             );
             t.runner.answer("ps", &[], Output::ok(&ps));
-            assert_eq!(over_ssh(&t.ctx()), want, "{server}");
+            assert_eq!(ssh(&t.ctx()).is_some(), want, "{server}");
         }
-        assert!(!from_server("5 6 a\n6 5 b\n", 5));
+    }
+
+    #[test]
+    fn a_loop_in_the_table_ends() {
+        assert!(!below_server("5 6 a\n6 5 b\n", 5));
     }
 
     #[test]
