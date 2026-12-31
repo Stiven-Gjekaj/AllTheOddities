@@ -49,8 +49,13 @@ impl Oddity for Remote {
                 };
                 state::record(ctx, NAME, undo)?;
                 ok(ctx, "launchctl", &["load", "-w", MAC_PLIST])?;
-                ctx.say("Screen Sharing is on. Connect with vnc://<this computer>.");
-                ctx.say("If macOS refuses, turn it on in System Settings > General > Sharing > Screen Sharing.");
+                // launchctl load can print an error and still give a success.
+                if !ctx.dry_run && !mac_is_on(ctx)? {
+                    bail!(
+                        "macOS did not turn on Screen Sharing. Turn it on in System Settings > General > Sharing > Screen Sharing"
+                    );
+                }
+                ctx.done("Screen Sharing is on. Connect with vnc://<this computer>.");
             }
             Os::Windows => {
                 let edition = crate::winreg::read(ctx, EDITION_KEY, "EditionID")?
@@ -82,7 +87,7 @@ impl Oddity for Remote {
                         ok(ctx, "powershell", &on)
                     })?;
                 }
-                ctx.say(
+                ctx.done(
                     "Remote Desktop is on. Connect with the Remote Desktop app to this computer.",
                 );
             }
@@ -98,7 +103,7 @@ impl Oddity for Remote {
                     state::record(ctx, NAME, undo)?;
                     ok(ctx, "grdctl", &["rdp", "enable"])?;
                 }
-                ctx.say("GNOME Remote Desktop is on.");
+                ctx.done("GNOME Remote Desktop is on.");
                 ctx.say("Set its user name and password in Settings > System > Remote Desktop. grdctl takes them only on the command line, where other programs can read them.");
             }
         }
@@ -226,6 +231,17 @@ mod tests {
             assert!(t.output().contains(" on"), "{}", t.output());
             assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), [], "{:?}", t.os);
         }
+    }
+
+    #[test]
+    fn macos_that_refuses_is_an_error() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.runner.answer("launchctl", &[], Output::ok(""));
+        t.runner
+            .answer("launchctl", &["print"], Output::fail(113, "not found"));
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.output().contains("is on"), "{}", t.output());
+        assert!(t.output().contains("System Settings"), "{}", t.output());
     }
 
     #[test]
