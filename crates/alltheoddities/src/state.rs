@@ -439,7 +439,8 @@ pub fn upsert_block(
             path: path.to_owned(),
             name: name.into(),
             comment: "#".into(),
-            made: old.is_none(),
+            // A link to a file that is not there is of the person.
+            made: old.is_none() && !path.is_symlink(),
         };
         record(ctx, oddity, step)?;
     }
@@ -937,6 +938,19 @@ mod tests {
                 "the first change stays: {report:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_a_link_to_a_file_that_odd_made() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = no_file(&t);
+        let target = t.home().join("target");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        put_block(&mut t, &path, "one").unwrap();
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(std::fs::read_link(&path).ok(), Some(target.clone()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
     }
 
     #[test]
