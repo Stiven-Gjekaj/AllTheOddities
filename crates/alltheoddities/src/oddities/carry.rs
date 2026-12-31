@@ -137,7 +137,7 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     }
     let cli = tailscale(ctx)?;
     let out_dir = ctx.state_dir.join("carry-out");
-    ctx.make_dir(&out_dir)?;
+    ctx.make_private_dir(&out_dir)?;
     let tar = out_dir.join(TAR);
     let tar_s = tar.to_string_lossy().into_owned();
     let home = ctx.home.to_string_lossy().into_owned();
@@ -153,6 +153,9 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     args.extend(rels.iter().map(String::as_str));
     let out = ctx.change(program, &args)?;
     if !out.success() {
+        if tar.exists() {
+            ctx.remove_file(&tar)?;
+        }
         bail!("tar failed: {}", out.reason());
     }
     let target = format!("{computer}:");
@@ -334,7 +337,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     let cli = tailscale(ctx)?;
     let staging = ctx.state_dir.join("carry");
     let files_dir = staging.join("files");
-    ctx.make_dir(&staging)?;
+    ctx.make_private_dir(&staging)?;
     let staging_s = staging.to_string_lossy().into_owned();
     // The files that the person saw in the list wait here. So take a newer
     // archive if there is one, and do not wait for it.
@@ -453,7 +456,33 @@ fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path, came: Option<SystemTime
         after_sha256: state::sha256_hex(text.as_bytes()),
     };
     state::record(ctx, NAME, step)?;
-    ctx.write_file(to, &text)
+    let ssh = ctx.home.join(".ssh");
+    if to.starts_with(&ssh) {
+        if !ssh.exists() {
+            ctx.make_private_dir(&ssh)?;
+        }
+        ctx.write_private(to, &text)
+    } else if is_private(from) {
+        ctx.write_private(to, &text)
+    } else {
+        ctx.write_file(to, &text)
+    }
+}
+
+/// True when other users cannot read the file. Windows has no such mode, and
+/// the home directory is private there.
+fn is_private(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o004 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -871,5 +900,38 @@ mod tests {
             // It never waits, because no file comes to the inbox.
             assert!(!t.runner.calls().concat().contains(&"--wait".into()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_received_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: PathBuf| p.metadata().unwrap().permissions().mode() & 0o777;
+        let mut t = host();
+        std::fs::remove_dir_all(t.home().join(".ssh")).unwrap();
+        came(&t, TAR, ".ssh/id_new=k\n.netrc=k\n.vimrc=v");
+        odd(&mut t, &["receive"]);
+        let files = t.state_dir().join("carry/files");
+        assert_eq!(mode(t.state_dir().join("carry")), 0o700);
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(files.join(".netrc"), private).unwrap();
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+        assert_eq!(mode(t.home().join(".ssh")), 0o700);
+        assert_eq!(mode(t.home().join(".ssh/id_new")), 0o600);
+        assert_eq!(mode(t.home().join(".netrc")), 0o600);
+        assert_ne!(mode(t.home().join(".vimrc")) & 0o044, 0);
+        odd(&mut t, &["send", "laptop"]);
+        assert_eq!(mode(t.state_dir().join("carry-out")), 0o700);
+    }
+
+    #[test]
+    fn a_tar_that_fails_leaves_no_archive() {
+        let mut t = host();
+        t.runner.answer("tar", &[], Output::fail(1, "disk full"));
+        let tar = t.state_dir().join("carry-out").join(TAR);
+        let half = tar.clone();
+        t.runner.effect("tar", move |_| put(&half, b"half"));
+        assert_eq!(odd(&mut t, &["send", "laptop"]), Exit::Failed);
+        assert!(!tar.exists());
     }
 }
