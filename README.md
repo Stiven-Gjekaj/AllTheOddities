@@ -6,6 +6,7 @@
 
 _One command, `odd`. The same oddity on Windows, on macOS and on Linux._
 
+[![Downloads](https://img.shields.io/github/downloads/Stiven-Gjekaj/AllTheOddities/total?style=for-the-badge&label=downloads&labelColor=030712&color=facc15&logo=github&logoColor=facc15)](https://github.com/Stiven-Gjekaj/AllTheOddities/releases)
 ![Rust](https://img.shields.io/badge/rust-facc15?style=for-the-badge&logo=rust&logoColor=030712)
 ![Windows](https://img.shields.io/badge/windows-fb923c?style=for-the-badge&logo=windows&logoColor=030712)
 ![macOS](https://img.shields.io/badge/macos-f472b6?style=for-the-badge&logo=apple&logoColor=030712)
