@@ -10,9 +10,8 @@ use crate::host::Os;
 use crate::state::sha256_hex;
 
 /// The newest release, from the API of GitHub.
-pub const LATEST: &str =
-    "https://api.github.com/repos/Stiven-Gjekaj/AllTheOddities/releases/latest";
-const DOWNLOAD: &str = "https://github.com/Stiven-Gjekaj/AllTheOddities/releases/download";
+pub const LATEST: &str = "https://api.github.com/repos/ZeroWarnings/AllTheOddities/releases/latest";
+const DOWNLOAD: &str = "https://github.com/ZeroWarnings/AllTheOddities/releases/download";
 /// The target of this build, such as `aarch64-apple-darwin`.
 const TARGET: &str = env!("ODD_TARGET");
 
@@ -118,7 +117,7 @@ mod tests {
     fn release(t: &TestCtx, tag: &str, bytes: &[u8], sum: &str) {
         t.http.page(LATEST, &format!(r#"{{"tag_name":"{tag}"}}"#));
         let base =
-            format!("https://github.com/Stiven-Gjekaj/AllTheOddities/releases/download/{tag}");
+            format!("https://github.com/ZeroWarnings/AllTheOddities/releases/download/{tag}");
         t.http
             .bytes(&format!("{base}/{}", file_name(t.os)), bytes.to_vec());
         t.http.page(

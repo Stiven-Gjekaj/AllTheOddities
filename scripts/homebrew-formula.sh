@@ -14,7 +14,7 @@ set -euo pipefail
 USAGE="usage: homebrew-formula.sh <version> <SHA256SUMS> [base-url]"
 VERSION="${1:?$USAGE}"
 SUMS="${2:?$USAGE}"
-BASE="${3:-https://github.com/Stiven-Gjekaj/AllTheOddities/releases/download/v${VERSION}}"
+BASE="${3:-https://github.com/ZeroWarnings/AllTheOddities/releases/download/v${VERSION}}"
 SCRIPT="homebrew-formula.sh"
 source "$(dirname "$0")/lib-digest.sh"
 
@@ -28,7 +28,7 @@ cat <<FORMULA
 # file from the SHA256SUMS of the release. Change the script, and not this file.
 class Alltheoddities < Formula
   desc "${DESCRIPTION}"
-  homepage "https://github.com/Stiven-Gjekaj/AllTheOddities"
+  homepage "https://github.com/ZeroWarnings/AllTheOddities"
   version "${VERSION}"
   license "GPL-3.0-or-later"
 

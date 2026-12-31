@@ -1,11 +1,11 @@
 #!/bin/sh
 # Installs odd, the command of AllTheOddities, on macOS or Linux.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.sh | sh
 #
 # With arguments, it runs odd one time and installs nothing:
 #
-#   curl -fsSL https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh | sh -s -- ssh
+#   curl -fsSL https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.sh | sh -s -- ssh
 #
 # ODD_VERSION=v2026.12.0 selects a release. The default is the latest one.
 # The script checks the binary against SHA256SUMS before it runs it.
@@ -16,8 +16,8 @@ set -eu
 # only after the last brace, so a download that is cut does nothing.
 {
 
-repo=https://github.com/Stiven-Gjekaj/AllTheOddities
-script=https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh
+repo=https://github.com/ZeroWarnings/AllTheOddities
+script=https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.sh
 if [ -n "${ODD_BASE_URL:-}" ]; then
     base=$ODD_BASE_URL # for the tests only
 elif [ -n "${ODD_VERSION:-}" ]; then

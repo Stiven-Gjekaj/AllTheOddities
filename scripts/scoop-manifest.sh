@@ -13,7 +13,7 @@ set -euo pipefail
 USAGE="usage: scoop-manifest.sh <version> <SHA256SUMS> [base-url]"
 VERSION="${1:?$USAGE}"
 SUMS="${2:?$USAGE}"
-BASE="${3:-https://github.com/Stiven-Gjekaj/AllTheOddities/releases/download/v${VERSION}}"
+BASE="${3:-https://github.com/ZeroWarnings/AllTheOddities/releases/download/v${VERSION}}"
 SCRIPT="scoop-manifest.sh"
 source "$(dirname "$0")/lib-digest.sh"
 
@@ -22,13 +22,13 @@ ARM64="$(digest odd-aarch64-pc-windows-msvc.exe)"
 
 # The address of a later release, for the autoupdate of Scoop. Scoop puts the
 # version where $version stands, and it hashes the file itself.
-LATER='https://github.com/Stiven-Gjekaj/AllTheOddities/releases/download/v$version/odd'
+LATER='https://github.com/ZeroWarnings/AllTheOddities/releases/download/v$version/odd'
 
 cat <<MANIFEST
 {
     "version": "${VERSION}",
     "description": "${DESCRIPTION}",
-    "homepage": "https://github.com/Stiven-Gjekaj/AllTheOddities",
+    "homepage": "https://github.com/ZeroWarnings/AllTheOddities",
     "license": "GPL-3.0-or-later",
     "notes": "Scoop updates odd. Use scoop update alltheoddities, and not odd update. Some oddities need a shell that runs as Administrator.",
     "architecture": {

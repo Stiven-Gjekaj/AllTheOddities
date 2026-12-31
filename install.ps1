@@ -1,11 +1,11 @@
 # Installs odd, the command of AllTheOddities, on Windows.
 # It runs in Windows PowerShell 5.1 and in PowerShell 7.
 #
-#   irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.ps1 | iex
 #
 # With arguments, it runs odd one time and installs nothing:
 #
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) ssh
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.ps1))) ssh
 #
 # $env:ODD_VERSION = 'v2026.12.0' selects a release. The default is the
 # latest one. The script checks the binary against SHA256SUMS before it runs it.
@@ -25,7 +25,7 @@ function Get-Odd([string]$dir) {
     # Windows PowerShell 5.1 does not offer TLS 1.2 by default.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $repo = 'https://github.com/Stiven-Gjekaj/AllTheOddities'
+    $repo = 'https://github.com/ZeroWarnings/AllTheOddities'
     if ($env:ODD_BASE_URL) { $base = $env:ODD_BASE_URL } # for the tests only
     elseif ($env:ODD_VERSION) { $base = "$repo/releases/download/$env:ODD_VERSION" }
     else { $base = "$repo/releases/latest/download" }
@@ -72,7 +72,7 @@ try {
             $quoted = $OddArgs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
             $version = if ($env:ODD_VERSION) { "`$env:ODD_VERSION = '" + $env:ODD_VERSION.Replace("'", "''") + "'; " } else { '' }
             Write-Host 'odd is not installed, so use this line in the PowerShell that runs as administrator:'
-            Write-Host "$version& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) $($quoted -join ' ')"
+            Write-Host "$version& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ZeroWarnings/AllTheOddities/main/install.ps1))) $($quoted -join ' ')"
         }
     } else {
         $dir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd'
