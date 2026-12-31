@@ -307,6 +307,14 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     save(ctx, &path, &file)
 }
 
+/// Takes a step out of the record, after a change that did not happen.
+pub fn forget(ctx: &mut Ctx<'_>, oddity: &str, step: &Undo) -> Result<()> {
+    let path = path_of(ctx, oddity);
+    let mut file = load(&path, oddity)?;
+    file.steps.retain(|s| s != step);
+    save(ctx, &path, &file)
+}
+
 /// The checksum of the answer of a command that reads a value. An error is an
 /// answer too: a value that does not exist gives one.
 fn answer(ctx: &Ctx<'_>, query: &[String]) -> Result<String> {

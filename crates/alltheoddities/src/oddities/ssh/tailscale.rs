@@ -324,6 +324,41 @@ impl Drop for KeyFile {
     }
 }
 
+/// The state of tailscaled, such as `Running` or `NeedsLogin`.
+fn backend_state(ctx: &Ctx<'_>, cli: &str) -> String {
+    ctx.query(cli, &["status", "--json"])
+        .ok()
+        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["BackendState"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The steps that give back the state that was there. A computer that was on
+/// a tailnet stays on it.
+fn undo_steps(cli: &str, state: &str, ssh_was_off: bool) -> Vec<Undo> {
+    let step = |args: &[&str]| Undo::Run {
+        program: cli.to_owned(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+    };
+    let mut steps = match state {
+        "Running" | "Starting" | "NeedsMachineAuth" => vec![],
+        "Stopped" => vec![step(&["down"])],
+        _ => return vec![step(&["logout"])],
+    };
+    if ssh_was_off {
+        steps.push(step(&["set", "--ssh=false"]));
+    }
+    steps
+}
+
+/// True when the settings say that Tailscale SSH is off.
+fn ssh_is_off(ctx: &Ctx<'_>, cli: &str) -> bool {
+    ctx.query(cli, &["debug", "prefs"])
+        .ok()
+        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
+        .is_some_and(|v| v["RunSSH"] == false)
+}
+
 /// Joins the tailnet, and prints how to connect.
 pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     let cli = match cli(ctx) {
@@ -368,14 +403,14 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     if ctx.host.os == Os::Linux {
         start_daemon(ctx, &cli)?;
     }
-    state::record(
-        ctx,
-        NAME,
-        Undo::Run {
-            program: cli.clone(),
-            args: vec!["logout".into()],
-        },
-    )?;
+    let before = backend_state(ctx, &cli);
+    let ssh_was_off = args.contains(&"--ssh".into()) && ssh_is_off(ctx, &cli);
+    let steps = undo_steps(&cli, &before, ssh_was_off);
+    let known = state::steps(ctx, NAME)?;
+    let new: Vec<Undo> = steps.into_iter().filter(|s| !known.contains(s)).collect();
+    for step in &new {
+        state::record(ctx, NAME, step.clone())?;
+    }
     if ctx.dry_run {
         ctx.say(&format!(
             "would run: {cli} up --auth-key=file:<a file that only you can read>"
@@ -392,6 +427,15 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     let out = ctx.change(&cli, &refs)?;
     drop(guard);
     if !out.success() {
+        // `up` can stop before a change, or it can join and then fail. After
+        // the first one, undo has nothing to do.
+        let now = backend_state(ctx, &cli);
+        let same = !now.is_empty() && now == before;
+        if same || matches!(now.as_str(), "NeedsLogin" | "NoState") {
+            for step in &new {
+                state::forget(ctx, NAME, step)?;
+            }
+        }
         bail!("tailscale up failed: {}", out.reason());
     }
 
@@ -444,6 +488,7 @@ mod tests {
         t.runner
             .answer("tailscale", &["status"], Output::ok(STATUS));
         t.runner.answer("tailscale", &["logout"], Output::ok(""));
+        t.runner.answer("tailscale", &["debug"], Output::ok("{}"));
         t.runner.answer("icacls", &[], Output::ok(""));
         t.env.insert("USER".into(), "you".into());
         t
@@ -719,6 +764,68 @@ mod tests {
         assert_eq!(super::static_arch("x86_64"), Some("amd64"));
         assert_eq!(super::static_arch("aarch64"), Some("arm64"));
         assert_eq!(super::static_arch("riscv64"), None);
+    }
+
+    /// The undo steps after a run on a computer with this state of Tailscale.
+    fn steps_after(state: &str, up: Output, prefs: &str, args: &[&str]) -> Vec<String> {
+        let mut t = host(Os::Linux);
+        let status = STATUS.replacen('{', &format!("{{\"BackendState\":\"{state}\","), 1);
+        t.runner
+            .answer("tailscale", &["status"], Output::ok(&status));
+        t.runner
+            .answer("tailscale", &["debug", "prefs"], Output::ok(prefs));
+        t.runner.answer("tailscale", &["up"], up);
+        t.ask.push(KEY);
+        odd(&mut t, args);
+        let steps = crate::state::steps(&t.ctx(), "ssh").unwrap();
+        steps
+            .into_iter()
+            .map(|s| match s {
+                crate::state::Undo::Run { args, .. } => args.join(" "),
+                _ => panic!("{s:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn undo_keeps_a_tailnet_login_that_was_there() {
+        for state in ["Running", "Starting", "NeedsMachineAuth"] {
+            assert!(steps_after(state, Output::ok(""), "", &[]).is_empty());
+        }
+        assert_eq!(steps_after("Stopped", Output::ok(""), "", &[]), ["down"]);
+        for state in ["NeedsLogin", "NoState"] {
+            assert_eq!(steps_after(state, Output::ok(""), "", &[]), ["logout"]);
+        }
+    }
+
+    #[test]
+    fn a_failed_join_leaves_no_undo_step() {
+        let refused = || Output::fail(1, "changing settings needs all flags");
+        let ssh = &["--tailscale-ssh"][..];
+        let off = "{\"RunSSH\": false}";
+        for state in ["Running", "Stopped", "NeedsLogin"] {
+            assert!(
+                steps_after(state, refused(), off, ssh).is_empty(),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_turns_off_the_tailscale_ssh_that_odd_turned_on() {
+        let ssh = &["--tailscale-ssh"][..];
+        for (state, prefs, want) in [
+            ("Running", "{\"RunSSH\": false}", &["set --ssh=false"][..]),
+            ("Running", "{\"RunSSH\": true}", &[]),
+            (
+                "Stopped",
+                "{\"RunSSH\": false}",
+                &["down", "set --ssh=false"],
+            ),
+            ("NeedsLogin", "{\"RunSSH\": false}", &["logout"]),
+        ] {
+            assert_eq!(steps_after(state, Output::ok(""), prefs, ssh), want);
+        }
     }
 
     #[test]
