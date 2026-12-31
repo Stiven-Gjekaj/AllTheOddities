@@ -67,6 +67,33 @@ try {
     if ($Odd -and $out -notmatch 'odd \d{4}\.\d+\.\d+ \(') { Fail "odd did not print its version: $out" }
     if (Test-Path (Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd') 'odd.exe')) { Fail 'run once installed odd' }
 
+    # run_once_says_how_to_run_again_as_an_administrator
+    # The CI runs as an administrator, so the real odd does not exit 3 there.
+    # cmd.exe stands in for it, and exits with the code that it gets.
+    if ($Odd) {
+        $admin = Join-Path $release 'admin'
+        New-Item -ItemType Directory -Path $admin | Out-Null
+        $lines = foreach ($arch in 'x86_64', 'aarch64') {
+            $name = "odd-$arch-pc-windows-msvc.exe"
+            $path = Join-Path $admin $name
+            Copy-Item $env:ComSpec $path
+            "$((Get-FileHash -Algorithm SHA256 $path).Hash.ToLower())  $name"
+        }
+        Set-Content -Path (Join-Path $admin 'SHA256SUMS') -Value ($lines -join "`n")
+        $again = "install.ps1))) '/c' 'exit 3'"
+        $good = $env:ODD_BASE_URL
+        $env:ODD_BASE_URL = "$good/admin"
+        foreach ($version in 'v1', $null) {
+            $env:ODD_VERSION = $version
+            $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') '/c' 'exit 3' 2>&1) -join ''
+            if ($LASTEXITCODE -ne 3) { Fail "run once exited $LASTEXITCODE, not 3: $out" }
+            if (-not $out.Contains($again)) { Fail "no line to run again: $out" }
+            if ($version -and -not $out.Contains("`$env:ODD_VERSION = 'v1'; & (")) { Fail "the line has no version: $out" }
+            if (-not $version -and $out.Contains('ODD_VERSION')) { Fail "the line has a version: $out" }
+        }
+        $env:ODD_BASE_URL = $good
+    }
+
     # a_new_odd_that_does_not_run_keeps_the_old_one
     # Only Windows refuses to start this file.
     if ($Odd) {

@@ -70,8 +70,9 @@ try {
         # line that it prints cannot work.
         if ($code -eq 3) {
             $quoted = $OddArgs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
+            $version = if ($env:ODD_VERSION) { "`$env:ODD_VERSION = '" + $env:ODD_VERSION.Replace("'", "''") + "'; " } else { '' }
             Write-Host 'odd is not installed, so use this line in the PowerShell that runs as administrator:'
-            Write-Host "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) $($quoted -join ' ')"
+            Write-Host "$version& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) $($quoted -join ' ')"
         }
     } else {
         $dir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd'
