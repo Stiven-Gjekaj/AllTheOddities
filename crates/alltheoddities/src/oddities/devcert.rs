@@ -1,7 +1,7 @@
 //! `odd devcert`: a local certificate authority, a certificate for localhost,
 //! and the trust of the host in that authority.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -50,67 +50,35 @@ impl Oddity for Devcert {
         let openssl = openssl(ctx)?;
         let dir = dir(ctx);
         ctx.make_dir(&dir)?;
+        let made = make_files(ctx, &openssl, &dir, &names);
+        // Under sudo, openssl wrote the files as root, and a key that only
+        // root can read is of no use to the server of the person.
+        if dir.exists() {
+            ctx.give_to_person(&dir);
+        }
+        made?;
         let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
-        let (ca_key, ca_pem) = (p("ca.key"), p("ca.pem"));
-        if !(dir.join("ca.pem").exists() && dir.join("ca.key").exists()) {
-            let subj = format!("/CN={CA_NAME}");
-            run_ok(
-                ctx,
-                &openssl,
-                &[
-                    "req",
-                    "-x509",
-                    "-new",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-keyout",
-                    &ca_key,
-                    "-out",
-                    &ca_pem,
-                    "-days",
-                    "3650",
-                    "-subj",
-                    &subj,
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE",
-                    "-addext",
-                    "keyUsage=critical,keyCertSign,cRLSign",
-                ],
-            )?;
-            ctx.say(&format!("The authority {CA_NAME} is in {}.", dir.display()));
-        }
-        let mut san = vec![
-            "DNS:localhost".to_owned(),
-            "IP:127.0.0.1".into(),
-            "IP:::1".into(),
-        ];
-        for n in &names {
-            let kind = if n.parse::<std::net::IpAddr>().is_ok() {
-                "IP"
-            } else {
-                "DNS"
-            };
-            san.push(format!("{kind}:{n}"));
-        }
-        let ext = format!(
-            "subjectAltName={}\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n",
-            san.join(",")
-        );
-        ctx.write_file(&dir.join("ext.cnf"), &ext)?;
-        let (key, csr, pem, cnf) = (
-            p("localhost.key"),
-            p("localhost.csr"),
-            p("localhost.pem"),
-            p("ext.cnf"),
-        );
+        trust(ctx, &p("ca.pem"))?;
+        ctx.say("Use these files in your server:");
+        ctx.say(&format!("  certificate: {}", p("localhost.pem")));
+        ctx.say(&format!("  key:         {}", p("localhost.key")));
+        ctx.say("Firefox has its own store of authorities. Import ca.pem there, or turn on security.enterprise_roots.enabled.");
+        Ok(Exit::Done)
+    }
+}
+
+/// Makes the authority when it is not there, and a new certificate.
+fn make_files(ctx: &mut Ctx<'_>, openssl: &str, dir: &Path, names: &[String]) -> Result<()> {
+    let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
+    let (ca_key, ca_pem) = (p("ca.key"), p("ca.pem"));
+    if !(dir.join("ca.pem").exists() && dir.join("ca.key").exists()) {
+        let subj = format!("/CN={CA_NAME}");
         run_ok(
             ctx,
-            &openssl,
+            openssl,
             &[
                 "req",
+                "-x509",
                 "-new",
                 "-newkey",
                 "ec",
@@ -118,49 +86,86 @@ impl Oddity for Devcert {
                 "ec_paramgen_curve:prime256v1",
                 "-nodes",
                 "-keyout",
-                &key,
-                "-out",
-                &csr,
-                "-subj",
-                "/CN=localhost",
-            ],
-        )?;
-        run_ok(
-            ctx,
-            &openssl,
-            &[
-                "x509",
-                "-req",
-                "-in",
-                &csr,
-                "-CA",
-                &ca_pem,
-                "-CAkey",
                 &ca_key,
-                "-CAcreateserial",
                 "-out",
-                &pem,
+                &ca_pem,
                 "-days",
-                "825",
-                "-extfile",
-                &cnf,
+                "3650",
+                "-subj",
+                &subj,
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
             ],
         )?;
-        // Under sudo, openssl wrote the files as root, and a key that only
-        // root can read is of no use to the server of the person.
-        if let Some(user) = ctx.env.get("SUDO_USER").cloned()
-            && ctx.host.os != Os::Windows
-        {
-            let d = dir.to_string_lossy().into_owned();
-            run_ok(ctx, "chown", &["-R", &user, &d])?;
-        }
-        trust(ctx, &ca_pem)?;
-        ctx.say("Use these files in your server:");
-        ctx.say(&format!("  certificate: {pem}"));
-        ctx.say(&format!("  key:         {key}"));
-        ctx.say("Firefox has its own store of authorities. Import ca.pem there, or turn on security.enterprise_roots.enabled.");
-        Ok(Exit::Done)
+        ctx.done(&format!("The authority {CA_NAME} is in {}.", dir.display()));
     }
+    let mut san = vec![
+        "DNS:localhost".to_owned(),
+        "IP:127.0.0.1".into(),
+        "IP:::1".into(),
+    ];
+    for n in names {
+        let kind = if n.parse::<std::net::IpAddr>().is_ok() {
+            "IP"
+        } else {
+            "DNS"
+        };
+        san.push(format!("{kind}:{n}"));
+    }
+    let ext = format!(
+        "subjectAltName={}\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n",
+        san.join(",")
+    );
+    ctx.write_file(&dir.join("ext.cnf"), &ext)?;
+    let (key, csr, pem, cnf) = (
+        p("localhost.key"),
+        p("localhost.csr"),
+        p("localhost.pem"),
+        p("ext.cnf"),
+    );
+    run_ok(
+        ctx,
+        openssl,
+        &[
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            &key,
+            "-out",
+            &csr,
+            "-subj",
+            "/CN=localhost",
+        ],
+    )?;
+    run_ok(
+        ctx,
+        openssl,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            &csr,
+            "-CA",
+            &ca_pem,
+            "-CAkey",
+            &ca_key,
+            "-CAcreateserial",
+            "-out",
+            &pem,
+            "-days",
+            "825",
+            "-extfile",
+            &cnf,
+        ],
+    )?;
+    Ok(())
 }
 
 /// The folder of the files of odd devcert.
@@ -274,7 +279,7 @@ fn trust(ctx: &mut Ctx<'_>, ca_pem: &str) -> Result<()> {
             run_ok(ctx, update, &[])?;
         }
     }
-    ctx.say(&format!("This computer trusts {CA_NAME}."));
+    ctx.done(&format!("This computer trusts {CA_NAME}."));
     Ok(())
 }
 
@@ -432,6 +437,31 @@ mod tests {
                 .calls()
                 .contains(&vec!["chown".into(), "-R".into(), "you".into(), dir])
         );
+    }
+
+    #[test]
+    fn under_sudo_each_new_folder_goes_to_the_person() {
+        let mut t = host(Os::MacOs);
+        std::fs::create_dir_all(t.home()).unwrap();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        let local = t.home().join(".local").to_string_lossy().into_owned();
+        let chown = ["chown".into(), "-R".into(), "you".into(), local];
+        assert!(t.runner.calls().contains(&chown.to_vec()));
+    }
+
+    #[test]
+    fn under_sudo_the_files_go_to_the_person_after_a_failure() {
+        let mut t = host(Os::Linux);
+        with_ca(&mut t);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        t.runner.answer("openssl", &[], Output::fail(1, "no"));
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        let dir = super::dir(&t.ctx()).to_string_lossy().into_owned();
+        let last = t.runner.calls().pop().unwrap();
+        assert_eq!(last, ["chown", "-R", "you", dir.as_str()]);
     }
 
     #[test]
