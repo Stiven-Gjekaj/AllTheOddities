@@ -81,6 +81,14 @@ impl Oddity for CachePurge {
         let mut freed = 0;
         let mut failed = false;
         for (name, path) in &caches {
+            if let Ok(target) = std::fs::read_link(path) {
+                ctx.say(&format!(
+                    "{name:9} {} is a link to {}. odd does not delete it.",
+                    path.display(),
+                    target.display()
+                ));
+                continue;
+            }
             let (bytes, files) = size(path);
             let line = format!(
                 "{name:9} {:>9}  {files:>7} files  {}",
@@ -437,5 +445,20 @@ mod tests {
         assert_eq!(odd(&mut t, &["--all"]), Exit::Failed);
         assert!(store.join("x/blob").exists() && !pip.exists());
         assert!(t.output().contains("not on PATH"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_that_is_a_link_stays() {
+        let mut t = TestCtx::new(Os::Linux);
+        let big = fill(&t, "big", 5000);
+        let link = t.home().join(".cache/pip");
+        std::fs::create_dir_all(t.home().join(".cache")).unwrap();
+        std::os::unix::fs::symlink(&big, &link).unwrap();
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Done);
+        assert!(link.is_dir() && big.join("x/blob").exists());
+        let out = t.output();
+        assert!(out.contains("is a link to"), "{out}");
+        assert!(out.contains("Freed 0 B"), "{out}");
     }
 }
