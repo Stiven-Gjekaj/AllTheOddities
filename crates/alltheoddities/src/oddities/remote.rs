@@ -36,6 +36,9 @@ impl Oddity for Remote {
     fn needs_admin(&self, _m: &ArgMatches, ctx: &Ctx<'_>) -> bool {
         ctx.host.os != Os::Linux
     }
+    fn no_undo_under_sudo(&self, os: Os) -> bool {
+        os == Os::Linux
+    }
     fn run(&self, _m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match ctx.host.os {
             Os::MacOs => {
@@ -93,6 +96,11 @@ impl Oddity for Remote {
                 );
             }
             Os::Linux => {
+                if ctx.env.contains_key("SUDO_USER") {
+                    ctx.say("GNOME Remote Desktop belongs to one person, and sudo changes the one of root.");
+                    ctx.say("Run odd remote without sudo.");
+                    return Ok(Exit::Usage);
+                }
                 if !ctx.runner.on_path("grdctl") {
                     bail!("this Linux has no grdctl, so odd cannot turn on GNOME Remote Desktop");
                 }
@@ -263,6 +271,42 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         assert_eq!(odd(&mut t, &[]), Exit::Failed);
         assert!(t.output().contains("GNOME"), "{}", t.output());
+    }
+
+    #[test]
+    fn linux_under_sudo_changes_nothing() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.with_path(&["grdctl"]);
+        t.runner.answer("grdctl", &[], Output::ok(""));
+        assert_eq!(odd(&mut t, &[]), Exit::Usage);
+        assert!(t.runner.calls().is_empty());
+        assert!(t.output().contains("without sudo"), "{}", t.output());
+    }
+
+    #[test]
+    fn linux_undo_under_sudo_keeps_the_record() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.with_path(&["grdctl"]);
+        t.runner.answer("grdctl", &[], Output::ok(""));
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        let calls = t.runner.calls().len();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Usage);
+        assert_eq!(t.runner.calls().len(), calls);
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn macos_works_under_sudo() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        t.runner.answer("launchctl", &[], Output::ok(""));
+        t.runner
+            .answer_once("launchctl", &["print"], Output::fail(113, "not found"));
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
     }
 
     #[test]
