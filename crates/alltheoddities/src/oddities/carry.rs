@@ -210,6 +210,21 @@ fn archives(dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+/// The files in the staging folder that are not from odd. Taildrop gives each
+/// file that waits, and cannot select one.
+fn others(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with("odd-carry"))
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found
+}
+
 /// Moves a file or a folder to a name that is free beside it.
 fn set_aside(from: &Path, name: &str) -> Result<PathBuf> {
     let free = |n: u32| match n {
@@ -317,6 +332,13 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
         }
     }
     ctx.give_to_person(&staging);
+    let other = others(&staging);
+    if !other.is_empty() {
+        ctx.say("Taildrop also gave files that are not from odd carry. They are here:");
+        for p in &other {
+            ctx.say(&format!("  {}", p.display()));
+        }
+    }
     let mut rels = Vec::new();
     walk(&files_dir, &files_dir, &mut rels);
     rels.sort();
@@ -767,5 +789,16 @@ mod tests {
         let file = std::fs::File::options().write(true).open(&to).unwrap();
         file.set_modified(later).unwrap();
         assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+    }
+
+    #[test]
+    fn the_other_files_of_taildrop_are_named() {
+        let mut t = host();
+        came(&t, "holiday.jpg", "jpg");
+        odd(&mut t, &["receive"]);
+        let photo = t.state_dir().join("carry/holiday.jpg");
+        assert!(photo.exists());
+        let out = t.output();
+        assert!(out.contains(&*photo.to_string_lossy()), "{out}");
     }
 }
