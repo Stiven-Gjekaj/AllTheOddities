@@ -125,13 +125,17 @@ fn macos(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
 
 fn linux(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     let old = first_line(ctx, "hostnamectl", &["--static"]);
-    let mut set = |ctx: &mut Ctx<'_>| ok(ctx, "hostnamectl", &["set-hostname", name]);
+    // With no option, hostnamectl also replaces the pretty name, such as
+    // "Ann's Laptop", and undo could not bring it back.
+    let set = |name: &str| ["set-hostname", "--static", "--transient", name].map(String::from);
+    let new = set(name);
+    let mut change = |ctx: &mut Ctx<'_>| ok(ctx, "hostnamectl", &new.each_ref().map(|a| &a[..]));
     match &old {
         Some(old) => {
-            let undo = ("hostnamectl", vec!["set-hostname".into(), old.clone()]);
-            state::change_value(ctx, NAME, &["hostnamectl", "--static"], undo, &mut set)?;
+            let undo = ("hostnamectl", set(old).to_vec());
+            state::change_value(ctx, NAME, &["hostnamectl", "--static"], undo, &mut change)?;
         }
-        None => set(ctx)?,
+        None => change(ctx)?,
     }
     // Debian and its family name the computer in /etc/hosts too. An old
     // name there makes sudo wait for a lookup.
@@ -259,6 +263,30 @@ mod tests {
             std::fs::read_to_string(&hosts).unwrap(),
             "127.0.0.1 localhost\n127.0.1.1 box old.lan\n10.0.0.2 older\n"
         );
+    }
+
+    #[test]
+    fn linux_keeps_the_pretty_name() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("hostnamectl", &[], Output::ok("old\n"));
+        odd(&mut t, &["box"]);
+        odd(&mut t, &["--undo"]);
+        let sets: Vec<_> = t
+            .runner
+            .calls()
+            .into_iter()
+            .filter(|c| c[1] == "set-hostname")
+            .collect();
+        let set = |name| {
+            [
+                "hostnamectl",
+                "set-hostname",
+                "--static",
+                "--transient",
+                name,
+            ]
+        };
+        assert_eq!(sets, [set("box"), set("old")]);
     }
 
     #[test]
