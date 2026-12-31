@@ -205,6 +205,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
         }
         let _ = std::fs::remove_file(&tar);
     }
+    ctx.give_to_person(&staging);
     let mut rels = Vec::new();
     walk(&files_dir, &files_dir, &mut rels);
     rels.sort();
@@ -391,5 +392,17 @@ mod tests {
             std::fs::read_to_string(t.home().join(".ssh/config")).unwrap(),
             ".ssh/config"
         );
+    }
+
+    #[test]
+    fn under_sudo_the_received_files_belong_to_the_person() {
+        let mut t = host();
+        received(&t);
+        t.env.insert("SUDO_USER".into(), "ann".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        odd(&mut t, &["receive"]);
+        let staging = t.state_dir().join("carry");
+        let last = t.runner.calls().pop().unwrap();
+        assert_eq!(last, ["chown", "-R", "ann", &staging.to_string_lossy()]);
     }
 }
