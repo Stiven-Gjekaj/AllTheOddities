@@ -74,19 +74,24 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         let new = crate::block::upsert_before(&rest, BLOCK, BODY, "#", &|_: &str| true);
         (config.clone(), Some(text.clone()), new)
     };
+    // Win32-OpenSSH of winget is in another folder than the server of Windows,
+    // so ask the service for its program.
+    let sshd = &match ctx.host.os {
+        Os::Windows => super::server::service_program(ctx).unwrap_or(SSHD_WINDOWS.into()),
+        _ => SSHD_UNIX.to_owned(),
+    };
     if before.as_deref() == Some(new.as_str()) {
+        // The last run can stop between the config and the restart. Then the
+        // server still uses the old config.
+        if !ctx.dry_run && ctx.query(sshd, &["-t"])?.success() {
+            super::server::reload(ctx)?;
+        }
         ctx.say("The SSH server accepts keys only already.");
         return Ok(());
     }
     crate::session::warn(ctx, "keys-only login");
     ctx.write_file(&path, &new)?;
     if !ctx.dry_run {
-        // Win32-OpenSSH of winget is in another folder than the server of
-        // Windows, so ask the service for its program.
-        let sshd = &match ctx.host.os {
-            Os::Windows => super::server::service_program(ctx).unwrap_or(SSHD_WINDOWS.into()),
-            _ => SSHD_UNIX.to_owned(),
-        };
         let check = check_syntax(ctx, sshd).and_then(|o| {
             if !o.success() {
                 return Ok(o);
@@ -331,6 +336,21 @@ mod tests {
         assert!(drop_in.contains("PasswordAuthentication no"), "{drop_in}");
         assert_eq!(config(&mut t), WITH_INCLUDE);
         assert!(t.output().contains("second window"), "{}", t.output());
+    }
+
+    #[test]
+    fn a_new_run_restarts_the_server_that_did_not_restart() {
+        let mut t = host(Os::Windows, WINDOWS);
+        t.runner
+            .answer("sc", &["query"], Output::ok("STATE : 4  RUNNING"));
+        let restart = ["-NoProfile", "-Command", "Restart-Service sshd"];
+        t.runner
+            .answer_once("powershell", &restart, Output::fail(1, "cannot stop"));
+        assert!(apply(&mut t.ctx(), Ok(1)).is_err());
+        apply(&mut t.ctx(), Ok(1)).unwrap();
+        let calls = t.runner.calls();
+        let count = calls.iter().filter(|c| c[1..] == restart).count();
+        assert_eq!(count, 2);
     }
 
     #[test]
