@@ -314,9 +314,10 @@ it.
 When a settings file is a link, `odd` sends the text of its target.
 
 `odd carry receive` gets the files, unpacks them into
-`~/.local/state/odd/carry/files`, and lists them. On Linux, it waits for them
-with `tailscale file get`. On macOS and Windows, Tailscale puts them in
-Downloads, so `odd` looks there, and asks before it takes an archive. `odd`
+`~/.local/state/odd/carry/files` (`%LOCALAPPDATA%\odd\state\carry\files` on
+Windows), and lists them. On Linux, it waits for them with
+`tailscale file get`. On macOS and Windows, Tailscale puts them in Downloads,
+so `odd` looks there, and asks before it takes an archive. `odd`
 does not touch the other files that Taildrop gives it, and names them.
 
 `--apply` copies the files into your home directory:
@@ -370,7 +371,8 @@ copied, and their registry values.
 
 ## odd devcert
 
-`odd devcert [<name>...]` makes, in `~/.local/share/odd/devcert`:
+`odd devcert [<name>...]` makes, in `~/.local/share/odd/devcert`, or in
+`%LOCALAPPDATA%\odd\devcert` on Windows:
 
 1. A P-256 authority `odd devcert CA` (`ca.pem`, `ca.key`), one time.
 2. `localhost.pem` and `localhost.key` for `localhost`, `127.0.0.1`, `::1` and
