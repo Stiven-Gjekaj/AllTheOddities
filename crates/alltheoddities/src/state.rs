@@ -286,6 +286,10 @@ fn undo_one(
                 }
                 other => other.context("could not read the file")?,
             };
+            // The write failed after the record, or the person put it back.
+            if before.as_ref().is_some_and(|b| b.as_bytes() == now) {
+                return Ok(());
+            }
             if sha256_hex(&now) != *after_sha256 {
                 bail!("the file changed after odd wrote it, so odd keeps it");
             }
@@ -602,5 +606,20 @@ mod tests {
         let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         assert!(report.skipped.is_empty(), "{report:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn undo_of_a_change_that_never_reached_the_file_is_done() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"old");
+        let step = Undo::RestoreFile {
+            path: path.clone(),
+            before: Some("old".into()),
+            after_sha256: sha256_hex(b"new"),
+        };
+        record(&mut t.ctx(), "x", step).unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 }
