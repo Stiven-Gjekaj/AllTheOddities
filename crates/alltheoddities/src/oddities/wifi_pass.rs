@@ -77,12 +77,13 @@ pub fn wifi_qr_text(ssid: &str, password: Option<&str>) -> String {
     }
 }
 
-/// The value after `<label> :` on a line of `netsh` or `ipconfig`.
+/// The value after `<label> :` on a line of `netsh` or `ipconfig`. A name and a
+/// password can start or end with a space, so each other space stays.
 fn field(text: &str, label: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         (k.trim() == label)
-            .then(|| v.trim().to_owned())
+            .then(|| v.strip_prefix(' ').unwrap_or(v).to_owned())
             .filter(|v| !v.is_empty())
     })
 }
@@ -157,7 +158,8 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
     if !out.success() {
         bail!("could not read the password of {ssid}: {}", out.reason());
     }
-    let p = out.stdout.trim().to_owned();
+    // Only the line end is not a part of the password.
+    let p = out.stdout.lines().next().unwrap_or_default().to_owned();
     Ok((!p.is_empty()).then_some(p))
 }
 
@@ -247,6 +249,25 @@ mod tests {
             call.contains(&"name=Home".to_owned()) && call.contains(&"key=clear".to_owned()),
             "{call:?}"
         );
+    }
+
+    #[test]
+    fn a_space_at_the_end_of_a_password_stays() {
+        for os in [Os::MacOs, Os::Windows] {
+            let mut t = TestCtx::new(os);
+            t.runner.answer("security", &[], Output::ok(" hunter2 \n"));
+            t.runner.answer(
+                "netsh",
+                &[],
+                Output::ok("    Key Content            :  hunter2 \r\n"),
+            );
+            odd(&mut t, &["Home"]);
+            assert!(
+                t.output().contains("Password:  hunter2 \n"),
+                "{:?}",
+                t.output()
+            );
+        }
     }
 
     #[test]
