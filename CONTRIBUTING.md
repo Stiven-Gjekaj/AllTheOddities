@@ -60,6 +60,7 @@ A test gives it the fakes of
 | :-- | :-- | :-- |
 | Run a command that only reads | `ctx.query` | `t.runner.answer` |
 | Run a command that changes the host | `ctx.change` | `t.runner.answer`, then `t.runner.calls()` |
+| Run a command that makes files, such as `tar` | `ctx.change` | `t.runner.effect`, and `t.runner.answer` |
 | Find a file of the person | `ctx.home` | `t.home()`, a temporary folder |
 | Find a file of the system | `ctx.sys_path` | `t.sys`, a temporary folder |
 | Write or delete a file | `ctx.write_file`, `ctx.create_file`, `ctx.remove_file` | The real file in the temporary folder |
