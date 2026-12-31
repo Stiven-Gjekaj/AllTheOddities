@@ -10,6 +10,8 @@ use crate::oddity::Oddity;
 use crate::state::{self, Undo};
 
 const NAME: &str = "dns";
+/// The undo step that makes a Linux connection use its servers.
+const USE: &str = "use the servers of";
 
 const PRESETS: &[(&str, &[&str])] = &[
     ("cloudflare", &["1.1.1.1", "1.0.0.1"]),
@@ -91,6 +93,12 @@ impl Oddity for Dns {
             }
         }
         Ok(Exit::Done)
+    }
+    fn undo_call(&self, action: &str, arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        if action != USE {
+            bail!("odd dns has no undo step named {action}");
+        }
+        use_servers(ctx, arg)
     }
 }
 
@@ -355,24 +363,64 @@ fn set(ctx: &mut Ctx<'_>, net: &Network, list: &[String]) -> Result<()> {
     if net.servers == list {
         return Ok(());
     }
-    let up = cmd("nmcli", &["connection", "up", &net.id]);
-    let linux = ctx.host.os == Os::Linux;
-    if linux {
-        // Undo runs newest first, so it starts the connection last.
-        let (program, args) = up.clone();
-        let program = program.to_owned();
-        state::record(ctx, NAME, Undo::Run { program, args })?;
-    }
     let mut query = vec![net.query.0];
     query.extend(net.query.1.iter().map(String::as_str));
     let new = set_line(ctx.host.os, &net.id, list);
-    state::change_value(ctx, NAME, &query, net.undo.clone(), &mut |ctx| {
-        change(ctx, &new)
-    })?;
-    if linux {
-        change(ctx, &up)?;
+    if ctx.host.os != Os::Linux {
+        return state::change_value(ctx, NAME, &query, net.undo.clone(), &mut |ctx| {
+            change(ctx, &new)
+        });
     }
-    Ok(())
+    let before = state::steps(ctx, NAME)?;
+    // Undo runs newest first, so it uses the old servers after it wrote them.
+    let step = Undo::Call {
+        action: USE.into(),
+        arg: net.id.clone(),
+    };
+    state::record(ctx, NAME, step)?;
+    let mut failed = None;
+    state::change_value(ctx, NAME, &query, net.undo.clone(), &mut |ctx| {
+        change(ctx, &new)?;
+        if let Err(why) = use_servers(ctx, &net.id) {
+            // The network can be down now, so go back at once.
+            change(ctx, &net.undo)?;
+            failed = Some((why, use_servers(ctx, &net.id)));
+        }
+        Ok(())
+    })?;
+    match failed {
+        None => Ok(()),
+        Some((why, back)) => {
+            state::forget(ctx, NAME, &|s| !before.contains(s))?;
+            match back {
+                Ok(()) => bail!("{why:#}. odd put the old servers back"),
+                Err(_) => bail!(
+                    "{why:#}. odd wrote the old servers back, but {0} does not start. Start it with: nmcli connection up {1}",
+                    net.label,
+                    crate::profile::sh_quote(&net.id)
+                ),
+            }
+        }
+    }
+}
+
+/// Makes NetworkManager use the servers that a connection has now. It does
+/// nothing for a connection that is not active.
+fn use_servers(ctx: &mut Ctx<'_>, conn: &str) -> Result<()> {
+    let devices = cmd(
+        "nmcli",
+        &["-g", "GENERAL.DEVICES", "connection", "show", conn],
+    );
+    let devices = run(ctx, &devices)?;
+    let Some(device) = devices.trim().split(',').next().filter(|d| !d.is_empty()) else {
+        return Ok(());
+    };
+    // A reapply keeps the connection up. Not each change and not each device
+    // can do it, and then the connection must start again.
+    if change(ctx, &cmd("nmcli", &["device", "reapply", device])).is_ok() {
+        return Ok(());
+    }
+    change(ctx, &cmd("nmcli", &["connection", "up", conn]))
 }
 
 #[cfg(test)]
@@ -500,6 +548,10 @@ mod tests {
         t.runner
             .answer("nmcli", &["-g"], Output::ok("auto\n\nno\n"));
         t.runner
+            .answer("nmcli", &["-g", "GENERAL.DEVICES"], Output::ok("wlan0\n"));
+        t.runner
+            .answer("nmcli", &["device", "reapply"], Output::ok(""));
+        t.runner
             .answer("nmcli", &["connection", "modify"], Output::ok(""));
         t.runner
             .answer("nmcli", &["connection", "up"], Output::ok(""));
@@ -563,6 +615,81 @@ mod tests {
         odd(&mut t, &["set", "quad9"]);
         odd(&mut t, &["--undo"]);
         assert_eq!(last_modify(&t)[1], "10.0.0.1,10.0.0.2");
+    }
+
+    fn ran(t: &TestCtx, words: &[&str]) -> usize {
+        t.runner
+            .calls()
+            .iter()
+            .filter(|c| {
+                c[1..].starts_with(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+            })
+            .count()
+    }
+
+    #[test]
+    fn linux_keeps_the_connection_up() {
+        let mut t = linux();
+        odd(&mut t, &["set", "quad9"]);
+        odd(&mut t, &["--undo"]);
+        assert_eq!(ran(&t, &["device", "reapply", "wlan0"]), 2);
+        assert_eq!(ran(&t, &["connection", "up"]), 0);
+        let calls = t.runner.calls();
+        assert_eq!(calls.last().unwrap()[2], "reapply");
+    }
+
+    #[test]
+    fn linux_starts_the_connection_again_when_it_must() {
+        let mut t = linux();
+        t.runner.answer(
+            "nmcli",
+            &["device", "reapply"],
+            Output::fail(1, "not possible"),
+        );
+        assert_eq!(odd(&mut t, &["set", "quad9"]), Exit::Done);
+        assert_eq!(ran(&t, &["connection", "up", "Home:5G"]), 1);
+    }
+
+    #[test]
+    fn linux_puts_the_old_servers_back_when_the_connection_does_not_start() {
+        let mut t = linux_static();
+        let secrets = Output::fail(4, "Secrets were required, but not provided");
+        t.runner.answer(
+            "nmcli",
+            &["device", "reapply"],
+            Output::fail(1, "not possible"),
+        );
+        t.runner.answer("nmcli", &["connection", "up"], secrets);
+        assert_eq!(odd(&mut t, &["set", "quad9"]), Exit::Failed);
+        assert_eq!(ran(&t, &["connection", "modify"]), 2);
+        assert_eq!(last_modify(&t)[1], "192.168.1.1");
+        assert!(
+            t.output().contains("Secrets were required"),
+            "{}",
+            t.output()
+        );
+        assert!(
+            t.output().contains("nmcli connection up 'Home:5G'"),
+            "{}",
+            t.output()
+        );
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
+    }
+
+    #[test]
+    fn a_failed_change_keeps_the_step_of_the_first_change() {
+        let mut t = linux_static();
+        assert_eq!(odd(&mut t, &["set", "quad9"]), Exit::Done);
+        let first = state::steps(&t.ctx(), NAME).unwrap();
+        t.runner.answer(
+            "nmcli",
+            &["device", "reapply"],
+            Output::fail(1, "not possible"),
+        );
+        t.runner
+            .answer("nmcli", &["connection", "up"], Output::fail(4, "no"));
+        assert_eq!(odd(&mut t, &["set", "google"]), Exit::Failed);
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), first);
     }
 
     #[test]
