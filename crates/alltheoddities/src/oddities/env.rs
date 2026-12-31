@@ -69,13 +69,12 @@ pub fn valid_name(name: &str) -> bool {
 
 fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
     if ctx.host.os == Os::Windows {
-        let before = crate::winreg::read(ctx, ENV_KEY, name)?;
+        let before = crate::winreg::read_exact(ctx, ENV_KEY, name)?;
         if before.as_ref().is_some_and(|(_, d)| d == value) {
             ctx.say(&format!("{name} has this value already."));
             return Ok(());
         }
-        state::record(ctx, NAME, crate::winreg::undo_step(ENV_KEY, name, before))?;
-        crate::winreg::write(ctx, ENV_KEY, name, "REG_SZ", value)?;
+        crate::winreg::set_from(ctx, NAME, ENV_KEY, name, before, ("REG_SZ", value))?;
         if !ctx.dry_run {
             crate::winreg::broadcast_change();
         }
@@ -121,7 +120,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
         state::steps(ctx, NAME)?
             .into_iter()
             .filter_map(|s| match s {
-                Undo::Run { args, .. } => args.get(3).cloned(),
+                Undo::Run { args, .. } | Undo::SetValue { args, .. } => args.get(3).cloned(),
                 _ => None,
             })
             .collect()
@@ -215,23 +214,38 @@ mod tests {
         assert!(!t.home().join(".profile").exists());
     }
 
+    /// Windows with a value for EDITOR, or with none.
     fn windows(before: Option<&str>) -> TestCtx {
         let t = TestCtx::new(Os::Windows);
-        match before {
-            Some(v) => t.runner.answer(
-                "reg",
-                &["query"],
-                Output::ok(&format!(
-                    "\r\nHKEY_CURRENT_USER\\Environment\r\n    EDITOR    REG_SZ    {v}\r\n"
-                )),
-            ),
-            None => t
-                .runner
-                .answer("reg", &["query"], Output::fail(1, "ERROR: not found")),
-        }
         t.runner.answer("reg", &["add"], Output::ok(""));
         t.runner.answer("reg", &["delete"], Output::ok(""));
+        editor(&t, before);
         t
+    }
+
+    /// The answer of `reg query` for the value of EDITOR.
+    fn reg(value: Option<&str>) -> Output {
+        match value {
+            Some(v) => Output::ok(&format!("\r\nK\r\n    EDITOR    REG_SZ    {v}\r\n")),
+            None => Output::fail(1, "ERROR: not found"),
+        }
+    }
+
+    /// The value of EDITOR that Windows now has.
+    fn editor(t: &TestCtx, value: Option<&str>) {
+        let exact = value.map(|v| crate::winreg::exact("String", v));
+        let exact = exact.unwrap_or_else(|| Output::ok("None\r\n"));
+        t.runner.answer("powershell", &[], exact);
+        t.runner.answer("reg", &["query"], reg(value));
+    }
+
+    /// Runs `odd env set EDITOR <value>`, and Windows then has the value.
+    fn windows_set(t: &mut TestCtx, before: Option<&str>, value: &str) {
+        editor(t, before);
+        t.runner.answer("reg", &["query"], reg(Some(value)));
+        t.runner.answer_once("reg", &["query"], reg(before));
+        assert_eq!(odd(t, &["set", "EDITOR", value]), Exit::Done);
+        editor(t, Some(value));
     }
 
     fn calls(t: &TestCtx, verb: &str) -> Vec<Vec<String>> {
@@ -265,19 +279,45 @@ mod tests {
     #[test]
     fn windows_undo_deletes_a_new_value() {
         let mut t = windows(None);
-        odd(&mut t, &["set", "EDITOR", "nvim"]);
-        odd(&mut t, &["--undo"]);
+        windows_set(&mut t, None, "nvim");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert_eq!(calls(&t, "delete").len(), 1);
     }
 
     #[test]
     fn windows_undo_puts_back_the_old_value() {
         let mut t = windows(Some("vim"));
-        odd(&mut t, &["set", "EDITOR", "nvim"]);
-        odd(&mut t, &["--undo"]);
-        let adds = calls(&t, "add");
-        assert_eq!(adds.last().unwrap()[8], "vim");
+        windows_set(&mut t, Some("vim"), "nvim");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(calls(&t, "add").last().unwrap()[8], "vim");
         assert!(calls(&t, "delete").is_empty());
+    }
+
+    #[test]
+    fn windows_undo_keeps_a_value_that_the_person_set_later() {
+        let mut t = windows(None);
+        windows_set(&mut t, None, "nvim");
+        editor(&t, Some("code"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(calls(&t, "delete").is_empty(), "{}", t.output());
+    }
+
+    #[test]
+    fn windows_does_not_change_a_value_that_it_cannot_read() {
+        let mut t = windows(None);
+        t.runner
+            .answer("powershell", &[], Output::fail(1, "denied"));
+        assert_eq!(odd(&mut t, &["set", "EDITOR", "nvim"]), Exit::Failed);
+        assert!(calls(&t, "add").is_empty());
+    }
+
+    #[test]
+    fn windows_list_shows_the_names() {
+        let mut t = windows(None);
+        windows_set(&mut t, None, "nvim");
+        t.out.clear();
+        odd(&mut t, &["list"]);
+        assert_eq!(t.output(), "EDITOR\n");
     }
 
     #[test]
