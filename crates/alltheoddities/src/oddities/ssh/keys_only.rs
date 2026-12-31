@@ -1,5 +1,7 @@
 //! Make the SSH server accept keys only, and refuse passwords.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 
 use crate::ctx::Ctx;
@@ -37,6 +39,13 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         }
         Ok(0) => {
             ctx.say("Passwords stay on: no key may log in yet, so odd does not lock you out.");
+            return Ok(());
+        }
+        Ok(_) if for_root_only(ctx) => {
+            ctx.say(
+                "Passwords stay on: the keys are for root only, so each other account \
+                 needs its password. Run odd ssh --in with sudo from the account that logs in.",
+            );
             return Ok(());
         }
         Ok(_) => {}
@@ -120,6 +129,18 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     Ok(())
 }
 
+/// True when root runs `odd` with no `sudo`, as after `su -`. Then the keys go
+/// to the home directory of root, and no other account has one.
+fn for_root_only(ctx: &Ctx<'_>) -> bool {
+    let user = |name: &str| ctx.env.get(name).map(String::as_str);
+    let root_home = ["/root", "/var/root"]
+        .map(Path::new)
+        .contains(&ctx.home.as_path());
+    ctx.host.os != Os::Windows
+        && user("SUDO_USER").is_none_or(|u| u == "root")
+        && (root_home || user("USER") == Some("root"))
+}
+
 /// Runs `sshd -t`. A new SSH server can have no host key yet, and then the
 /// check fails on a correct config. So `odd` makes the host keys that are
 /// missing, and checks one more time. `ssh-keygen -A` keeps a key that exists.
@@ -162,6 +183,7 @@ mod tests {
             .answer(SSHD_WINDOWS, &["-T"], Output::ok(effective));
         t.runner.answer("systemctl", &[], Output::ok(""));
         t.runner.answer("powershell", &[], Output::ok(""));
+        t.runner.answer("chown", &[], Output::ok(""));
         t
     }
 
@@ -195,6 +217,20 @@ mod tests {
             "{}",
             t.output()
         );
+    }
+
+    #[test]
+    fn keys_for_root_alone_keep_passwords_on() {
+        let mut t = host(Os::Linux, WITH_INCLUDE);
+        t.env.insert("USER".into(), "root".into());
+        apply(&mut t.ctx(), Ok(1)).unwrap();
+        assert!(!checked(&t));
+        assert!(t.output().contains("for root only"), "{}", t.output());
+
+        // Under sudo, the keys belong to the person who ran sudo.
+        t.env.insert("SUDO_USER".into(), "you".into());
+        apply(&mut t.ctx(), Ok(1)).unwrap();
+        assert!(checked(&t));
     }
 
     #[test]
