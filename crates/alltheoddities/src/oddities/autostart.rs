@@ -302,31 +302,42 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Stops a command that runs now. When it fails, the command does not start at
+/// the next login, because its file goes. So that is not an error.
+fn stop(ctx: &mut Ctx<'_>, name: &str, program: &str, args: &[&str]) -> Result<()> {
+    let out = ctx.change(program, args)?;
+    if !out.success() {
+        let why = out.reason();
+        ctx.say(&format!(
+            "{name} can run until you log out, because {program} failed: {why}"
+        ));
+    }
+    Ok(())
+}
+
 fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
-    if entry(ctx, name)? == Entry::Other {
-        bail!("odd did not make the entry {name}, so odd keeps it");
+    match entry(ctx, name)? {
+        Entry::Odd => {}
+        Entry::Other => bail!("odd did not make the entry {name}, so odd keeps it"),
+        Entry::None => bail!("odd autostart has no command {name}. odd autostart list shows them"),
     }
     match ctx.host.os {
         Os::MacOs => {
             let path = agent_path(ctx, name);
             let p = path.to_string_lossy().into_owned();
-            let _ = ctx.change("launchctl", &["unload", "-w", &p]);
-            if path.exists() {
-                ctx.remove_file(&path)?;
-            }
+            stop(ctx, name, "launchctl", &["unload", "-w", &p])?;
+            ctx.remove_file(&path)?;
         }
         Os::Linux => {
             let unit = unit_name(name);
-            let _ = ctx.change("systemctl", &["--user", "disable", "--now", &unit]);
-            let path = unit_path(ctx, name);
-            if path.exists() {
-                ctx.remove_file(&path)?;
-            }
+            let disable = ["--user", "disable", "--now", &unit];
+            stop(ctx, name, "systemctl", &disable)?;
+            ctx.remove_file(&unit_path(ctx, name))?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
         }
         Os::Windows => {
             let value = format!("odd-{name}");
-            let _ = ctx.change("reg", &["delete", RUN_KEY, "/v", &value, "/f"]);
+            ok(ctx, "reg", &["delete", RUN_KEY, "/v", &value, "/f"])?;
         }
     }
     ctx.done(&format!("{name} no longer starts at login."));
@@ -549,8 +560,10 @@ mod tests {
     fn a_dry_run_does_not_say_that_the_program_starts() {
         let mut t = host(Os::Linux);
         odd(&mut t, &["add", "x", "--dry-run", "--", "/bin/x"]);
-        odd(&mut t, &["remove", "x", "--dry-run"]);
         assert!(!t.output().contains("at each login."), "{}", t.output());
+        odd(&mut t, &["add", "x", "--", "/bin/x"]);
+        t.out.clear();
+        assert_eq!(odd(&mut t, &["remove", "x", "--dry-run"]), Exit::Done);
         assert!(!t.output().contains("no longer"), "{}", t.output());
     }
 
@@ -611,5 +624,34 @@ mod tests {
         t.out.clear();
         odd(&mut t, &["list"]);
         assert_eq!(t.output().trim(), "sync");
+    }
+
+    #[test]
+    fn remove_of_an_unknown_name_fails() {
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let mut t = host(os);
+            assert_eq!(odd(&mut t, &["remove", "typo"]), Exit::Failed);
+            assert!(!t.output().contains("no longer"), "{}", t.output());
+        }
+    }
+
+    #[test]
+    fn remove_says_why_the_host_refused() {
+        let mut t = host(Os::Windows);
+        odd(&mut t, &ARGS);
+        run_value(&t, "odd-sync");
+        let denied = Output::fail(1, "ERROR: Access is denied.");
+        t.runner.answer("reg", &["delete"], denied);
+        assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Failed);
+        assert!(t.output().contains("Access is denied"), "{}", t.output());
+
+        let mut t = host(Os::Linux);
+        odd(&mut t, &ARGS);
+        let disable = ["--user", "disable"];
+        t.runner
+            .answer("systemctl", &disable, Output::fail(1, "no bus"));
+        assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Done);
+        assert!(t.output().contains("until you log out"), "{}", t.output());
+        assert!(!unit_path(&t.ctx(), "sync").exists());
     }
 }
