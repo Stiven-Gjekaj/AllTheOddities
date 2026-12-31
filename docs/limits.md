@@ -28,6 +28,8 @@ What each oddity cannot do on each host, and what the tests do not cover.
 - After `odd path remove`, the open shell still has the directory. There,
   `odd path add` says that it is on PATH already. Open a new shell first.
 - `odd` sees `ZDOTDIR` only when you export it.
+- With fish, run `odd path` and `odd env` without `sudo`. fish keeps its
+  variables for each person, so with `sudo` `odd` changes nothing and says so.
 
 ## odd ssh
 
