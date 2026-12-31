@@ -62,15 +62,28 @@ pub trait Runner {
     fn on_path(&self, program: &str) -> bool;
 }
 
+/// Makes a command write its messages in English, because `odd` reads them.
+/// `lc_all` is the present `LC_ALL`, which wins over each other variable. Its
+/// character set stays, so a name that is not ASCII stays whole.
+#[cfg(unix)]
+fn in_english(command: &mut Command, lc_all: Option<std::ffi::OsString>) {
+    if let Some(all) = lc_all.filter(|all| !all.is_empty()) {
+        command.env("LC_CTYPE", all);
+    }
+    command.env_remove("LC_ALL").env_remove("LANGUAGE");
+    command.env("LC_MESSAGES", "C");
+}
+
 /// The runner of the real host.
 pub struct HostRunner;
 
 impl Runner for HostRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<Output> {
-        let result = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output();
+        let mut command = Command::new(program);
+        command.args(args).stdin(Stdio::null());
+        #[cfg(unix)]
+        in_english(&mut command, std::env::var_os("LC_ALL"));
+        let result = command.output();
         let out = match result {
             Ok(out) => out,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -144,5 +157,25 @@ mod tests {
     #[test]
     fn reason_gives_the_status_with_no_text() {
         assert_eq!(Output::fail(5, "").reason(), "it ended with status 5");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_answers_in_english_and_keeps_utf8() {
+        let show = "echo $LC_ALL,$LANGUAGE,$LC_MESSAGES,$LC_CTYPE,$LANG";
+        let run = |all: Option<&str>| {
+            let mut command = super::Command::new("sh");
+            command.args(["-c", show]).env("LANG", "de_DE.UTF-8");
+            command.env("LANGUAGE", "de").env_remove("LC_CTYPE");
+            if let Some(all) = all {
+                command.env("LC_ALL", all);
+            }
+            super::in_english(&mut command, all.map(Into::into));
+            let out = command.output().unwrap().stdout;
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        assert_eq!(run(None), ",,C,,de_DE.UTF-8");
+        let all = Some("de_DE.UTF-8");
+        assert_eq!(run(all), ",,C,de_DE.UTF-8,de_DE.UTF-8");
     }
 }
