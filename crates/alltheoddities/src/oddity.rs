@@ -139,6 +139,10 @@ pub fn dispatch(argv: Vec<OsString>, ctx: &mut Ctx<'_>, oddities: &[&dyn Oddity]
         ctx.say(&format!("odd {name} does not run on {} yet.", ctx.host.os));
         return Exit::Usage;
     }
+    if ctx.home.as_os_str().is_empty() {
+        ctx.say("odd does not know your home directory. Set HOME to its full path.");
+        return Exit::Failed;
+    }
     if sub.get_flag("undo") {
         return run_undo(*oddity, &shown, ctx);
     }
@@ -537,5 +541,24 @@ mod tests {
             crate::state::record(ctx, "probe", step)?;
             Ok(Exit::Done)
         }
+    }
+
+    #[test]
+    fn without_a_home_an_oddity_does_not_run() {
+        let mut t = TestCtx::new(Os::Linux);
+        let p = Probe {
+            hosts: ALL,
+            admin: false,
+            undo: true,
+        };
+        for args in [&["probe"][..], &["probe", "--undo"]] {
+            let mut ctx = t.ctx();
+            ctx.home = std::path::PathBuf::new();
+            assert_eq!(dispatch(argv(args), &mut ctx, &[&p]), Exit::Failed);
+        }
+        assert!(t.output().contains("HOME"), "{}", t.output());
+        let mut ctx = t.ctx();
+        ctx.home = std::path::PathBuf::new();
+        assert_eq!(dispatch(argv(&["list"]), &mut ctx, &[&p]), Exit::Done);
     }
 }

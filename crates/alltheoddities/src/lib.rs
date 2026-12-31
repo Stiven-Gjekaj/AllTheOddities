@@ -23,6 +23,7 @@ pub mod winreg;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 /// Run the command that the person typed, and give the exit code.
 pub fn run() -> i32 {
@@ -35,17 +36,13 @@ pub fn run() -> i32 {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let flag = |f: &str| argv.iter().any(|a| a == f);
     let env = unicode(std::env::vars_os());
-    let home = env
-        .get("HOME")
-        .or_else(|| env.get("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
+    let home = home_of(&env).unwrap_or_default();
     let host = host::Host::current();
     let home = sudo_home(&env, host.os).unwrap_or(home);
     let state_dir = match host.os {
         host::Os::Windows => env
             .get("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
+            .map(PathBuf::from)
             .unwrap_or_else(|| home.join("AppData").join("Local"))
             .join("odd")
             .join("state"),
@@ -83,11 +80,20 @@ fn unicode(vars: impl IntoIterator<Item = (OsString, OsString)>) -> HashMap<Stri
         .collect()
 }
 
+/// The home directory. A part of a path is not one: `odd` would write its files
+/// into the present directory.
+fn home_of(env: &HashMap<String, String>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|name| env.get(*name).map(PathBuf::from))
+        .find(|path| path.is_absolute())
+}
+
 /// Under sudo, the home directory of the person who ran sudo, not of root.
-fn sudo_home(env: &HashMap<String, String>, os: host::Os) -> Option<std::path::PathBuf> {
+fn sudo_home(env: &HashMap<String, String>, os: host::Os) -> Option<PathBuf> {
     let user = env.get("SUDO_USER")?;
     if os == host::Os::MacOs {
-        return Some(std::path::PathBuf::from("/Users").join(user));
+        return Some(PathBuf::from("/Users").join(user));
     }
     let out = std::process::Command::new("getent")
         .args(["passwd", user])
@@ -98,7 +104,7 @@ fn sudo_home(env: &HashMap<String, String>, os: host::Os) -> Option<std::path::P
         .split(':')
         .nth(5)
         .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -117,5 +123,16 @@ mod tests {
         let bad = OsString::from_vec(vec![0xe9]);
         let vars = [("A".into(), bad), ("B".into(), "b".into())];
         assert_eq!(unicode(vars), env(&[("B", "b")]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_home_is_the_first_full_path() {
+        let home = |pairs: &[(&str, &str)]| home_of(&env(pairs));
+        let user = ("USERPROFILE", "/u");
+        assert_eq!(home(&[("HOME", "/h"), user]), Some("/h".into()));
+        assert_eq!(home(&[("HOME", ""), user]), Some("/u".into()));
+        assert_eq!(home(&[("HOME", "x")]), None);
+        assert_eq!(home(&[]), None);
     }
 }
