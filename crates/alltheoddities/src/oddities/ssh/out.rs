@@ -161,28 +161,25 @@ fn default_comment(ctx: &Ctx<'_>) -> String {
         .or_else(|| ctx.env.get("USERNAME"))
         .cloned()
         .unwrap_or_default();
-    let host = ctx
-        .query("hostname", &[])
+    format!("{user}@{}", short_hostname(ctx))
+}
+
+/// The name of this computer without its domain. Empty when it is not known.
+fn short_hostname(ctx: &Ctx<'_>) -> String {
+    ctx.query("hostname", &[])
         .map(|o| o.stdout.trim().split('.').next().unwrap_or("").to_owned())
-        .unwrap_or_default();
-    format!("{user}@{host}")
+        .unwrap_or_default()
 }
 
 fn agent(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
-    let key_s = key.to_string_lossy().into_owned();
+    let key_s = key.to_string_lossy();
+    let mut args = vec![&*key_s];
     match ctx.host.os {
-        Os::MacOs => {
-            if ctx.interactive("ssh-add", &["--apple-use-keychain", &key_s])? != 0 {
-                ctx.say("The agent did not take the key.");
-            }
-        }
+        Os::MacOs => args.insert(0, "--apple-use-keychain"),
         Os::Linux => {
-            if ctx.env.contains_key("SSH_AUTH_SOCK") {
-                if ctx.interactive("ssh-add", &[&key_s])? != 0 {
-                    ctx.say("The agent did not take the key.");
-                }
-            } else {
+            if !ctx.env.contains_key("SSH_AUTH_SOCK") {
                 ctx.say("No SSH agent runs. Start one with: eval \"$(ssh-agent -s)\"");
+                return Ok(());
             }
         }
         Os::Windows => {
@@ -203,10 +200,10 @@ fn agent(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
                     return Ok(());
                 }
             }
-            if ctx.interactive("ssh-add", &[&key_s])? != 0 {
-                ctx.say("The agent did not take the key.");
-            }
         }
+    }
+    if ctx.interactive("ssh-add", &args)? != 0 {
+        ctx.say("The agent did not take the key.");
     }
     Ok(())
 }
@@ -271,10 +268,7 @@ fn send_key(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
             .query("gh", &["auth", "status"])
             .is_ok_and(|o| o.success());
     if signed_in {
-        let title = ctx
-            .query("hostname", &[])
-            .map(|o| o.stdout.trim().split('.').next().unwrap_or("").to_owned())
-            .unwrap_or_default();
+        let title = short_hostname(ctx);
         let out = ctx.change("gh", &["ssh-key", "add", &public, "--title", &title])?;
         if out.success() {
             ctx.say(&format!("The key is on GitHub with the title \"{title}\"."));
