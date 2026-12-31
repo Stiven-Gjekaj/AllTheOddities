@@ -165,15 +165,19 @@ impl Ctx<'_> {
         self.runner.run(program, args)
     }
 
+    fn say_command(&mut self, program: &str, args: &[&str]) {
+        let line: Vec<&str> = std::iter::once(program)
+            .chain(args.iter().copied())
+            .collect();
+        self.say(&format!("would run: {}", line.join(" ")));
+    }
+
     /// Runs a command that changes the host. In dry-run it prints the
     /// command, and gives a success with no text.
     pub fn change(&mut self, program: &str, args: &[&str]) -> Result<Output> {
         self.fish_of_the_person(program)?;
         if self.dry_run {
-            let line = std::iter::once(program)
-                .chain(args.iter().copied())
-                .collect::<Vec<_>>();
-            self.say(&format!("would run: {}", line.join(" ")));
+            self.say_command(program, args);
             return Ok(Output::ok(""));
         }
         self.runner.run(program, args)
@@ -192,10 +196,7 @@ impl Ctx<'_> {
     /// so it can ask its own questions. In dry-run it prints the command.
     pub fn interactive(&mut self, program: &str, args: &[&str]) -> Result<i32> {
         if self.dry_run {
-            let line = std::iter::once(program)
-                .chain(args.iter().copied())
-                .collect::<Vec<_>>();
-            self.say(&format!("would run: {}", line.join(" ")));
+            self.say_command(program, args);
             return Ok(0);
         }
         self.runner.interactive(program, args)
