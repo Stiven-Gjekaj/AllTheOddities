@@ -74,7 +74,7 @@ impl Oddity for Hosts {
                     return Ok(Exit::Usage);
                 }
                 for (_, ns) in &mut lines {
-                    ns.retain(|n| !names.contains(n));
+                    ns.retain(|n| !has(&names, n));
                 }
                 lines.retain(|(_, ns)| !ns.is_empty());
                 lines.push((ip.clone(), names.clone()));
@@ -83,12 +83,12 @@ impl Oddity for Hosts {
             }
             Some(("remove", a)) => {
                 let name = a.get_one::<String>("name").cloned().unwrap_or_default();
-                if !lines.iter().any(|(_, ns)| ns.contains(&name)) {
+                if !lines.iter().any(|(_, ns)| has(ns, &name)) {
                     ctx.say(&format!("odd did not add {name}."));
                     return Ok(Exit::Done);
                 }
                 for (_, ns) in &mut lines {
-                    ns.retain(|n| *n != name);
+                    ns.retain(|n| !n.eq_ignore_ascii_case(&name));
                 }
                 lines.retain(|(_, ns)| !ns.is_empty());
                 save(ctx, &file, &lines)?;
@@ -105,6 +105,11 @@ impl Oddity for Hosts {
         }
         Ok(Exit::Done)
     }
+}
+
+/// True when `names` has `name`. The letter case of a host name does not count.
+fn has(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Labels of letters, digits and hyphens, with dots between them.
@@ -196,6 +201,16 @@ mod tests {
         odd(&mut t, &["add", "10.0.0.5", "nas"]);
         odd(&mut t, &["add", "10.0.0.6", "nas"]);
         assert_eq!(block(&path), "10.0.0.6 nas");
+    }
+
+    #[test]
+    fn the_letter_case_of_a_name_does_not_count() {
+        let (mut t, path) = host(Os::Linux);
+        odd(&mut t, &["add", "10.0.0.5", "nas"]);
+        odd(&mut t, &["add", "10.0.0.6", "NAS"]);
+        assert_eq!(block(&path), "10.0.0.6 NAS");
+        odd(&mut t, &["remove", "nas"]);
+        assert_eq!(block(&path), "");
     }
 
     #[test]
