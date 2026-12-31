@@ -27,6 +27,58 @@ pub fn read(ctx: &Ctx<'_>, key: &str, name: &str) -> Result<Option<(String, Stri
     }))
 }
 
+/// As [`read`], for a text that `odd` writes back. `reg.exe` answers in the
+/// code page of the console, which does not have each letter, and it gives the
+/// same status for a value that is not there and for an error. PowerShell gives
+/// the bytes of the text as hex, and an error is an error here.
+pub fn read_exact(ctx: &Ctx<'_>, key: &str, name: &str) -> Result<Option<(String, String)>> {
+    let (hive, path) = match key.split_once('\\') {
+        Some(("HKCU", path)) => ("CurrentUser", path),
+        Some(("HKLM", path)) => ("LocalMachine", path),
+        _ => bail!("odd does not know the registry key {key}"),
+    };
+    let (path, value) = (path.replace('\'', "''"), name.replace('\'', "''"));
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $k = [Microsoft.Win32.Registry]::{hive}.OpenSubKey('{path}'); \
+         if ($k -and $k.GetValueNames() -contains '{value}') {{ \
+         [string]$k.GetValueKind('{value}'); \
+         $v = [string]$k.GetValue('{value}', $null, 'DoNotExpandEnvironmentNames'); \
+         [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($v)) \
+         }} else {{ 'None' }}"
+    );
+    let out = ctx.query("powershell", &["-NoProfile", "-Command", &script])?;
+    if !out.success() {
+        bail!("odd could not read {key} {name}: {}", out.reason());
+    }
+    let mut lines = out.stdout.lines().map(str::trim);
+    let kind = match lines.next() {
+        Some("None") => return Ok(None),
+        Some("String") => "REG_SZ",
+        Some("ExpandString") => "REG_EXPAND_SZ",
+        // The other types have no text of the person.
+        Some("DWord" | "QWord" | "Binary") => return read(ctx, key, name),
+        _ => bail!("odd cannot read the value {name} of {key}"),
+    };
+    let hex = lines.next().unwrap_or_default();
+    let bytes: Option<Vec<u8>> = hex
+        .split('-')
+        .filter(|b| !b.is_empty())
+        .map(|b| u8::from_str_radix(b, 16).ok())
+        .collect();
+    match bytes.map(String::from_utf8) {
+        Some(Ok(text)) => Ok(Some((kind.to_owned(), text))),
+        _ => bail!("odd cannot read the value {name} of {key}"),
+    }
+}
+
+/// The answer of PowerShell to [`read_exact`], for the tests.
+#[cfg(test)]
+pub fn exact(kind: &str, data: &str) -> crate::run::Output {
+    let hex: Vec<String> = data.bytes().map(|b| format!("{b:02X}")).collect();
+    crate::run::Output::ok(&format!("{kind}\r\n{}\r\n", hex.join("-")))
+}
+
 /// Each value of a key: its name, its type and its data. Empty when the key
 /// does not exist.
 pub fn values(ctx: &Ctx<'_>, key: &str) -> Result<Vec<(String, String, String)>> {
@@ -72,7 +124,28 @@ pub fn set(
     kind: &str,
     data: &str,
 ) -> Result<()> {
-    let Undo::Run { program, args } = undo_step(key, name, read(ctx, key, name)?) else {
+    let mut before = read(ctx, key, name)?;
+    // The answer of reg.exe has a `?` or another letter for a letter that the
+    // code page does not have, so it is not a text to put back.
+    if before
+        .as_ref()
+        .is_some_and(|(_, d)| !d.is_ascii() || d.contains('?'))
+    {
+        before = read_exact(ctx, key, name)?;
+    }
+    set_from(ctx, oddity, key, name, before, (kind, data))
+}
+
+/// As [`set`], when the caller has the value before from [`read_exact`].
+pub fn set_from(
+    ctx: &mut Ctx<'_>,
+    oddity: &str,
+    key: &str,
+    name: &str,
+    before: Option<(String, String)>,
+    (kind, data): (&str, &str),
+) -> Result<()> {
+    let Undo::Run { program, args } = undo_step(key, name, before) else {
         bail!("no undo step for {key} {name}");
     };
     let query = ["reg", "query", key, "/v", name];
@@ -217,6 +290,36 @@ mod tests {
     }
 
     #[test]
+    fn read_exact_keeps_each_letter() {
+        let mut t = TestCtx::new(Os::Windows);
+        let text = "C:\\Users\\Jos\u{e9}\\bin;%A%\\\u{101}?;";
+        t.runner
+            .answer("powershell", &[], exact("ExpandString", text));
+        let got = read_exact(&t.ctx(), r"HKCU\Environment", "Path").unwrap();
+        assert_eq!(got, Some(("REG_EXPAND_SZ".into(), text.into())));
+        let script = t.runner.calls()[0][3].clone();
+        assert!(
+            script.contains("CurrentUser.OpenSubKey('Environment')"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn read_exact_knows_a_missing_value_from_an_error() {
+        let mut t = TestCtx::new(Os::Windows);
+        let mut read = |out: Output| {
+            t.runner.answer("powershell", &[], out);
+            read_exact(&t.ctx(), r"HKCU\Environment", "V")
+        };
+        assert_eq!(read(Output::ok("None\r\n")).unwrap(), None);
+        let empty = Some(("REG_SZ".to_owned(), String::new()));
+        assert_eq!(read(exact("String", "")).unwrap(), empty);
+        assert!(read(Output::fail(1, "denied")).is_err());
+        assert!(read(Output::ok("")).is_err());
+        assert!(read(Output::ok("String\r\nxx\r\n")).is_err());
+    }
+
+    #[test]
     fn values_reads_names_with_spaces_and_no_subkeys() {
         let mut t = TestCtx::new(Os::Windows);
         t.runner.answer(
@@ -284,6 +387,23 @@ mod tests {
         let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
         crate::state::undo(&mut t.ctx(), "x", &mut call).unwrap();
         t.runner.calls().into_iter().map(|c| c[1].clone()).collect()
+    }
+
+    #[test]
+    fn undo_of_set_puts_back_each_letter() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer("reg", &["add"], Output::ok(""));
+        let get = ["query", "HKCU\\X", "/v", "V"];
+        for _ in 0..2 {
+            t.runner.answer_once("reg", &get, query("Jos\u{fffd}"));
+        }
+        t.runner.answer("reg", &get, query("odd"));
+        t.runner
+            .answer("powershell", &[], exact("String", "Jos\u{e9}"));
+        set(&mut t.ctx(), "x", "HKCU\\X", "V", "REG_SZ", "odd").unwrap();
+        let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
+        crate::state::undo(&mut t.ctx(), "x", &mut call).unwrap();
+        assert_eq!(t.runner.calls().last().unwrap()[8], "Jos\u{e9}");
     }
 
     #[test]

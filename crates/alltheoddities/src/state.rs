@@ -186,6 +186,16 @@ fn upgrade(old: Vec<Undo>, oddity: &str) -> Vec<Undo> {
                 made: true,
             }),
             Undo::RemoveBlock { path, name, .. } if has_block(&new, path, name) => {}
+            Undo::Run { program, args } if program == "fish" => new.push(
+                // The command of those versions fails after it did its work.
+                match args.get(1).and_then(|a| old_fish_dir(a)) {
+                    Some(arg) => Undo::Call {
+                        action: "remove-entry".into(),
+                        arg,
+                    },
+                    None => step.clone(),
+                },
+            ),
             _ => new.push(step.clone()),
         }
     }
@@ -211,6 +221,20 @@ pub(crate) fn reload_ssh() -> Undo {
         action: RELOAD.into(),
         arg: "the config of the SSH server".into(),
     }
+}
+
+/// The directory in the undo command of `odd path` for fish, in version
+/// 2026.12.1 and older.
+fn old_fish_dir(script: &str) -> Option<String> {
+    let quoted = script
+        .strip_prefix("set -U fish_user_paths (string match -v -- '")?
+        .strip_suffix("' $fish_user_paths)")?;
+    let mut dir = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        dir.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    Some(dir)
 }
 
 /// True when the steps remove the block `name` from the file already.
@@ -467,6 +491,32 @@ pub fn undo_with(
     Ok(report)
 }
 
+/// Reverts only the steps that `pick` chooses, newest first, and takes them out
+/// of the record. It stops at a step that it cannot revert, and that step
+/// stays. Gives the number of steps.
+pub fn undo_some(
+    ctx: &mut Ctx<'_>,
+    oddity: &str,
+    call: &mut dyn FnMut(&str, &str, &mut Ctx<'_>) -> Result<()>,
+    pick: &dyn Fn(&Undo) -> bool,
+) -> Result<usize> {
+    let path = path_of(ctx, oddity);
+    let mut file = load(&path, oddity)?;
+    let mut count = 0;
+    for at in (0..file.steps.len()).rev() {
+        if !pick(&file.steps[at]) {
+            continue;
+        }
+        undo_one(ctx, &file.steps[at], call)?;
+        count += 1;
+        if !ctx.dry_run {
+            file.steps.remove(at);
+            save(ctx, &path, &file)?;
+        }
+    }
+    Ok(count)
+}
+
 fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[String]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = ctx.change(program, &args)?;
@@ -601,6 +651,29 @@ mod tests {
         assert_eq!(t.runner.calls(), vec![vec!["a", "2"], vec!["a", "1"]]);
         assert_eq!(report.undone.len(), 2);
         assert!(!t.state_dir().join("x.json").exists());
+    }
+
+    #[test]
+    fn undo_some_reverts_only_the_steps_that_it_gets() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("a", &[], Output::ok(""));
+        t.runner.answer("a", &["bad"], Output::fail(1, "no"));
+        for arg in ["1", "2", "bad", "3"] {
+            record(&mut t.ctx(), "x", run("a", arg)).unwrap();
+        }
+        let some = |t: &mut TestCtx, pick: &[&str]| {
+            let pick = |s: &Undo| matches!(s, Undo::Run { args, .. } if pick.contains(&&*args[0]));
+            undo_some(&mut t.ctx(), "x", &mut no_call(), &pick).map_err(drop)
+        };
+        t.dry_run = true;
+        assert_eq!(some(&mut t, &["1"]), Ok(1));
+        assert_eq!(steps(&t.ctx(), "x").unwrap().len(), 4);
+        t.dry_run = false;
+        assert_eq!(some(&mut t, &["1", "3"]), Ok(2));
+        assert_eq!(t.runner.calls(), [["a", "3"], ["a", "1"]]);
+        assert!(some(&mut t, &["2", "bad"]).is_err());
+        let left = [run("a", "2"), run("a", "bad")];
+        assert_eq!(steps(&t.ctx(), "x").unwrap(), left);
     }
 
     #[test]

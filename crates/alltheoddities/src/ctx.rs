@@ -120,6 +120,19 @@ fn overwrite(file: &mut std::fs::File, start: usize, bytes: &[u8]) -> std::io::R
 }
 
 impl Ctx<'_> {
+    /// An environment variable that is not empty. On Windows, the letter case
+    /// of its name does not count: Windows itself has `Path`, and not `PATH`.
+    pub fn var(&self, name: &str) -> Option<&str> {
+        let same = |k: &str| match self.host.os {
+            Os::Windows => k.eq_ignore_ascii_case(name),
+            _ => k == name,
+        };
+        self.env
+            .iter()
+            .find(|(k, v)| same(k) && !v.is_empty())
+            .map(|(_, v)| v.as_str())
+    }
+
     /// The path of a file of the system, such as `/etc/ssh/sshd_config`. A
     /// test puts it under its temporary directory.
     pub fn sys_path(&self, path: &str) -> PathBuf {

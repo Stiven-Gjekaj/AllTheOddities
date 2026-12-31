@@ -25,6 +25,9 @@ What each oddity cannot do on each host, and what the tests do not cover.
   is open already does not see it.
 - On Windows, a new `Path` reaches each new window. A window that is open
   already does not see it.
+- After `odd path remove`, the open shell still has the directory. There,
+  `odd path add` says that it is on PATH already. Open a new shell first.
+- `odd` sees `ZDOTDIR` only when you export it.
 
 ## odd ssh
 

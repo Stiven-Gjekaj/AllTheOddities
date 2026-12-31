@@ -28,12 +28,17 @@ Adds a directory to the PATH of the user for good.
 
 | Host | What `odd path add <dir>` changes | What undo does |
 | :-- | :-- | :-- |
-| macOS, Linux | A block of lines `export PATH="<dir>:$PATH"` in `~/.profile`, in `~/.zprofile` when the shell is zsh, and in `~/.bash_profile` when the shell is bash and that file exists | Removes the block. Deletes a file that `odd` made. |
-| macOS, Linux with fish | Runs `fish_add_path -U <dir>` | Takes the directory out of `fish_user_paths` |
+| macOS, Linux | A block of lines `export PATH="<dir>:$PATH"` in `~/.profile`, in `.zprofile` of `ZDOTDIR` or of the home directory when the shell is zsh, and in `~/.bash_profile`, or else `~/.bash_login`, when the shell is bash and that file exists | Removes the block. Deletes a file that `odd` made. |
+| macOS, Linux with fish | Runs `fish_add_path -U <dir>`. The directory must exist. | Takes the directory out of `fish_user_paths` |
 | Windows | Adds the directory to the user `Path` in the registry, keeps each `%VARIABLE%` in it, and tells open programs that the environment changed | Removes that entry, and only that entry |
 
 A directory that PATH has already, with or without a trailing slash, or in
-other letter case on Windows, changes nothing.
+other letter case on Windows, changes nothing. The shell reads the name of the
+directory as plain text, also when it has a `$`. `odd` refuses a name with a
+`:`, or a `;` on Windows, because PATH cannot hold it.
+
+`odd path remove <dir>` takes out one directory that `odd` added, and keeps the
+others. It does not change a directory that you added yourself.
 
 `odd path list` prints each entry of the PATH, and marks an entry that does
 not exist (`missing`) or that comes again (`repeat`).
@@ -161,7 +166,7 @@ login, the Tailscale part, and undo of these. It does not wait for an answer.
 
 | What it changes | What undo does |
 | :-- | :-- |
-| Writes `~/.gitconfig-<folder>` with the name and the email | Deletes the file, or puts back the text before |
+| Writes `~/.gitconfig-<folder>` with the name and the email. When another folder or a file of yours has that name, it takes `~/.gitconfig-<folder>-2`, and so on. | Deletes the file, or puts back the text before |
 | Adds `[includeIf "gitdir/i:<folder>/"]` with the path of that file to a block of `~/.gitconfig` (`gitdir:` on Linux, which has case-sensitive paths) | Removes the block |
 | With `--sign`: signs commits and tags with `~/.ssh/id_ed25519.pub`, and adds the key to `~/.ssh/allowed_signers` | Puts back `allowed_signers` |
 
@@ -170,7 +175,7 @@ resolved path. `odd git list` prints each folder with its name and email.
 
 ## odd env
 
-`odd env set <NAME> <value>`
+`odd env set <NAME> <value>`, `odd env unset <NAME>`, `odd env list`.
 
 | Host | What it changes |
 | :-- | :-- |
@@ -178,8 +183,11 @@ resolved path. `odd git list` prints each folder with its name and email.
 | macOS, Linux with fish | `set -Ux NAME value` |
 | Windows | The value `NAME` of `HKCU\Environment`, as `REG_SZ`, so a `%` stays as it is |
 
-Undo removes the line, or puts back the value before on Windows, or deletes a
-value that did not exist.
+Undo removes the line. On Windows and with fish, it puts back the value before,
+or deletes a value that did not exist. It keeps a value that you set later.
+
+`odd env unset <NAME>` does the same for one variable, and keeps the others.
+Except with fish and on Windows, a value cannot have a line break.
 
 ## odd tweaks
 
@@ -218,8 +226,9 @@ on Windows. Undo sets the old names back. On Linux, the pretty name, such as
 `odd hosts add <ip> <name>...`, `odd hosts remove <name>`, `odd hosts list`.
 `add` and `remove` need an administrator. Each entry goes in a block of
 `/etc/hosts`, or of `C:\Windows\System32\drivers\etc\hosts`. A name that
-the block has already moves to the new address. Undo removes the block, and
-keeps each line that the person wrote.
+the block has already moves to the new address. The letter case of a name does
+not count. When a line above the block has the name, that line wins, and `odd`
+says so. Undo removes the block, and keeps each line that the person wrote.
 
 ## odd dns
 

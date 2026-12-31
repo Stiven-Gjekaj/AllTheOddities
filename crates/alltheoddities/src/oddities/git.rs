@@ -91,16 +91,28 @@ pub fn full_folder(folder: &str) -> Result<(String, String)> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "folder".into());
-    let mut s = path.to_string_lossy().into_owned();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        s = rest.to_owned();
-    }
-    // A path of this computer. git takes forward slashes on Windows too.
-    s = s.replace('\\', "/");
+    let Some(path) = path.to_str() else {
+        bail!("the name of the folder {folder} is not UTF-8 text");
+    };
+    let mut s = git_path(path, cfg!(windows));
     if !s.ends_with('/') {
         s.push('/');
     }
     Ok((s, last))
+}
+
+/// A full path as git writes it. git takes forward slashes on Windows too, and
+/// does not know the long form `\\?\` of a path. On the other systems, a `\` is
+/// a character of a name. `windows` follows the computer, and not a test.
+fn git_path(path: &str, windows: bool) -> String {
+    if !windows {
+        return path.to_owned();
+    }
+    let short = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    };
+    short.replace('\\', "/")
 }
 
 /// A value in double quotes, as git reads it.
@@ -108,13 +120,53 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The text of a value that [`quote`] wrote. The outer quotes can be gone.
+fn unquote(s: &str) -> String {
+    let inner = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    unescape(inner.unwrap_or(s))
+}
+
+/// Takes out each `\` that makes the next character plain.
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out
+}
+
+/// The include of one folder in the block of odd.
+struct Include {
+    /// `gitdir` or `gitdir/i`.
+    kind: String,
+    folder: String,
+    profile: String,
+}
+
+impl Include {
+    /// git reads the folder as a pattern, so a `\` goes before each special
+    /// character. Then the pattern goes in double quotes.
+    fn lines(&self) -> String {
+        let mut pattern = String::new();
+        for c in self.folder.chars() {
+            if r"\*?[".contains(c) {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        let condition = quote(&format!("{}:{pattern}", self.kind));
+        format!("[includeIf {condition}]\n\tpath = {}", quote(&self.profile))
+    }
+}
+
 fn slashes(p: &std::path::Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+    git_path(&p.to_string_lossy(), cfg!(windows))
 }
 
 /// Writes a whole file and records how to put back the text before it.
 fn write_recorded(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
-    let before = std::fs::read_to_string(path).ok();
+    let before = state::read_text(path)?;
     if before.as_deref() == Some(text) {
         return Ok(());
     }
@@ -130,6 +182,12 @@ fn write_recorded(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Resu
 fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> Result<()> {
     let os = ctx.host.os;
     let (folder, last) = full_folder(folder)?;
+    if [&folder, name, email]
+        .iter()
+        .any(|t| t.contains(char::is_control))
+    {
+        bail!("the folder, the name and the email cannot have a line break or a tab");
+    }
     let safe: String = last
         .chars()
         .map(|c| {
@@ -140,7 +198,31 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
             }
         })
         .collect();
-    let profile: PathBuf = ctx.home.join(format!(".gitconfig-{safe}"));
+    // Before the first write, so a file that odd cannot read stops it here.
+    let config = ctx.home.join(".gitconfig");
+    let mut entries = includes(&state::read_text(&config)?.unwrap_or_default());
+    let own = entries.iter().find(|e| e.folder == folder);
+    let own = own.map(|e| e.profile.clone());
+    entries.retain(|e| e.folder != folder);
+    // macOS and Windows see Code and code as one file.
+    let used = |profile: &str| {
+        entries
+            .iter()
+            .any(|e| e.profile.eq_ignore_ascii_case(profile))
+    };
+    // An older odd could give one file to two folders. A file that no folder
+    // uses belongs to the person.
+    let profile = match own.filter(|p| !used(p)) {
+        Some(profile) => PathBuf::from(profile),
+        None => (1..)
+            .map(|n| match n {
+                1 => format!(".gitconfig-{safe}"),
+                _ => format!(".gitconfig-{safe}-{n}"),
+            })
+            .map(|file| ctx.home.join(file))
+            .find(|p| !used(&slashes(p)) && p.symlink_metadata().is_err())
+            .context("no free name for the file of this folder")?,
+    };
 
     let mut text = format!(
         "[user]\n\tname = {}\n\temail = {}\n",
@@ -160,7 +242,7 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
             quote(&slashes(&signers)),
         ));
         let line = format!("{email} namespaces=\"git\" {}", key.trim());
-        let old = std::fs::read_to_string(&signers).unwrap_or_default();
+        let old = state::read_text(&signers)?.unwrap_or_default();
         if !old.lines().any(|l| l.trim() == line) {
             let mut new = old.clone();
             if !new.is_empty() && !new.ends_with('\n') {
@@ -179,39 +261,40 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
     } else {
         "gitdir/i"
     };
-    let config = ctx.home.join(".gitconfig");
-    let old = std::fs::read_to_string(&config).unwrap_or_default();
-    let mut entries: Vec<(String, String)> = includes(&old)
-        .into_iter()
-        .filter(|(f, _)| !f.ends_with(&format!(":{folder}")))
-        .collect();
-    entries.push((format!("{kind}:{folder}"), slashes(&profile)));
-    let body: Vec<String> = entries
-        .iter()
-        .map(|(f, p)| format!("[includeIf \"{f}\"]\n\tpath = {}", quote(p)))
-        .collect();
+    entries.push(Include {
+        kind: kind.into(),
+        folder: folder.clone(),
+        profile: slashes(&profile),
+    });
+    let body: Vec<String> = entries.iter().map(Include::lines).collect();
     state::upsert_block(ctx, NAME, &config, NAME, &body.join("\n"), &|_: &str| false)?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "Each repository under {folder} commits as {name} <{email}>."
     ));
     Ok(())
 }
 
-/// The `gitdir` conditions and the profile files in the block of odd.
-fn includes(config: &str) -> Vec<(String, String)> {
+/// The includes in the block of odd. Version 2026.12.1 and older wrote a
+/// folder with no `\`, and this reads such a folder too.
+fn includes(config: &str) -> Vec<Include> {
     let Some(body) = crate::block::body(config, NAME, "#") else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut cond = None;
+    let mut condition = None;
     for line in body.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("[includeIf \"") {
-            cond = rest.strip_suffix("\"]").map(str::to_owned);
+            condition = rest.strip_suffix("\"]").map(unescape);
         } else if let Some(path) = line.strip_prefix("path = ")
-            && let Some(c) = cond.take()
+            && let Some(c) = condition.take()
+            && let Some((kind, pattern)) = c.split_once(':')
         {
-            out.push((c, path.trim_matches('"').replace("\\\\", "\\")));
+            out.push(Include {
+                kind: kind.to_owned(),
+                folder: unescape(pattern),
+                profile: unquote(path),
+            });
         }
     }
     out
@@ -219,11 +302,7 @@ fn includes(config: &str) -> Vec<(String, String)> {
 
 fn value(text: &str, key: &str) -> String {
     text.lines()
-        .find_map(|l| {
-            l.trim()
-                .strip_prefix(&format!("{key} = "))
-                .map(|v| v.trim_matches('"').to_owned())
-        })
+        .find_map(|l| l.trim().strip_prefix(&format!("{key} = ")).map(unquote))
         .unwrap_or_default()
 }
 
@@ -233,14 +312,11 @@ fn list(ctx: &mut Ctx<'_>) {
     if entries.is_empty() {
         ctx.say("odd git has no folder yet.");
     }
-    for (cond, path) in entries {
-        let folder = cond
-            .split_once(':')
-            .map(|(_, f)| f.to_owned())
-            .unwrap_or(cond);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+    for entry in entries {
+        let text = std::fs::read_to_string(&entry.profile).unwrap_or_default();
         ctx.say(&format!(
-            "{folder}  {} <{}>",
+            "{}  {} <{}>",
+            entry.folder,
             value(&text, "name"),
             value(&text, "email")
         ));
@@ -295,6 +371,16 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_writes_nothing_and_does_not_say_that_it_did() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        let args = ["add", &a, "--name", "A", "--email", "a@x", "--dry-run"];
+        assert_eq!(odd(&mut t, &args), Exit::Done);
+        assert!(!t.home().join(".gitconfig-a").exists());
+        assert!(!t.output().contains("commits as"), "{}", t.output());
+    }
+
+    #[test]
     fn a_second_folder_joins_the_block() {
         let mut t = TestCtx::new(Os::MacOs);
         let (a, b) = (folder(&t, "a"), folder(&t, "b"));
@@ -315,6 +401,87 @@ mod tests {
         assert!(read(&t, ".gitconfig-a").contains("A2"));
     }
 
+    fn add_code(t: &mut TestCtx, parent: &str, name: &str, email: &str) {
+        let f = folder(t, &format!("{parent}/{name}"));
+        let args = ["add", &f, "--name", "Ann", "--email", email];
+        assert_eq!(odd(t, &args), Exit::Done);
+    }
+
+    /// Checks the email that each of the two folders has.
+    fn check_code(t: &mut TestCtx, first: &str, second: &str) {
+        t.out.clear();
+        odd(t, &["list"]);
+        let out = t.output();
+        for line in [
+            format!("personal/{first}/  Ann <home@x>"),
+            format!("office/{second}/  Ann <office@x>"),
+        ] {
+            assert!(out.contains(&line), "{out}");
+        }
+    }
+
+    #[test]
+    fn two_folders_with_the_same_last_name_keep_their_own_email() {
+        let mut t = TestCtx::new(Os::Linux);
+        add_code(&mut t, "personal", "code", "old@x");
+        add_code(&mut t, "office", "code", "office@x");
+        add_code(&mut t, "personal", "code", "home@x");
+        check_code(&mut t, "code", "code");
+        assert!(read(&t, ".gitconfig-code-2").contains("office@x"));
+        assert!(!t.home().join(".gitconfig-code-3").exists());
+    }
+
+    #[test]
+    fn two_names_that_differ_only_in_letter_case_have_two_files() {
+        let mut t = TestCtx::new(Os::MacOs);
+        add_code(&mut t, "personal", "Code", "home@x");
+        add_code(&mut t, "office", "code", "office@x");
+        check_code(&mut t, "Code", "code");
+        assert!(t.home().join(".gitconfig-code-2").exists());
+    }
+
+    #[test]
+    fn a_file_that_an_older_odd_gave_to_two_folders_splits() {
+        let mut t = TestCtx::new(Os::Linux);
+        add_code(&mut t, "personal", "code", "home@x");
+        let office = folder(&t, "office/code");
+        let config = read(&t, ".gitconfig");
+        let mut both = includes(&config);
+        both.push(Include {
+            kind: "gitdir".into(),
+            folder: full_folder(&office).unwrap().0,
+            profile: both[0].profile.clone(),
+        });
+        let body: Vec<String> = both.iter().map(Include::lines).collect();
+        let text = crate::block::upsert(&config, NAME, &body.join("\n"), "#");
+        std::fs::write(t.home().join(".gitconfig"), text).unwrap();
+        add_code(&mut t, "office", "code", "office@x");
+        check_code(&mut t, "code", "code");
+    }
+
+    #[test]
+    fn add_keeps_a_profile_file_that_the_person_wrote() {
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(t.home().join(".gitconfig-code"), "mine\n").unwrap();
+        add_code(&mut t, "office", "code", "office@x");
+        assert_eq!(read(&t, ".gitconfig-code"), "mine\n");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(read(&t, ".gitconfig-code"), "mine\n");
+        assert!(!t.home().join(".gitconfig-code-2").exists());
+    }
+
+    #[test]
+    fn a_gitconfig_that_is_not_utf8_stops_before_the_first_write() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(t.home().join(".gitconfig"), b"# Jos\xe9\n").unwrap();
+        let args = ["add", &a, "--name", "A", "--email", "a@x"];
+        assert_eq!(odd(&mut t, &args), Exit::Failed);
+        assert!(!t.home().join(".gitconfig-a").exists());
+    }
+
     #[test]
     fn a_value_with_a_quote_is_escaped() {
         let mut t = TestCtx::new(Os::Linux);
@@ -324,6 +491,71 @@ mod tests {
             &["add", &a, "--name", r#"Ann "the" O\Neil"#, "--email", "a@x"],
         );
         assert!(read(&t, ".gitconfig-a").contains(r#"name = "Ann \"the\" O\\Neil""#));
+    }
+
+    #[test]
+    fn git_path_writes_a_share_and_a_drive_of_windows() {
+        assert_eq!(git_path(r"\\?\UNC\nas\work", true), "//nas/work");
+        assert_eq!(git_path(r"\\?\C:\a b", true), "C:/a b");
+        assert_eq!(git_path(r"C:\a", true), "C:/a");
+        assert_eq!(git_path(r"/a\b", false), r"/a\b");
+    }
+
+    #[test]
+    fn a_folder_with_special_characters_is_plain_text_for_git() {
+        for (folder, pattern) in [
+            (r#"/a"b/"#, r#"/a\"b/"#),
+            ("/w[1]/", r"/w\\[1]/"),
+            ("/c*?/", r"/c\\*\\?/"),
+            (r"/d\e/", r"/d\\\\e/"),
+        ] {
+            let include = Include {
+                kind: "gitdir".into(),
+                folder: folder.into(),
+                profile: r#"/h/"p"#.into(),
+            };
+            let lines = include.lines();
+            assert_eq!(
+                lines,
+                format!("[includeIf \"gitdir:{pattern}\"]\n\tpath = \"/h/\\\"p\"")
+            );
+            let back = &includes(&crate::block::upsert("", NAME, &lines, "#"))[0];
+            assert_eq!((&*back.folder, &*back.profile), (folder, r#"/h/"p"#));
+        }
+    }
+
+    #[test]
+    fn list_shows_a_quote_in_a_name() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        let name = r#"Ann "A" \"#;
+        odd(&mut t, &["add", &a, "--name", name, "--email", "a@x"]);
+        t.out.clear();
+        odd(&mut t, &["list"]);
+        assert!(t.output().contains(&format!("{name} <a@x>")));
+    }
+
+    #[test]
+    fn a_folder_of_an_older_odd_is_the_same_folder() {
+        let old = "[includeIf \"gitdir:/x/w[1]/\"]\n\tpath = \"/h/p\"";
+        let read = |body: &str| includes(&crate::block::upsert("", NAME, body, "#"));
+        let entry = &read(old)[0];
+        assert_eq!(entry.folder, "/x/w[1]/");
+        assert!(
+            entry.lines().contains(r"gitdir:/x/w\\[1]/"),
+            "{}",
+            entry.lines()
+        );
+        assert_eq!(read(&entry.lines())[0].folder, "/x/w[1]/");
+    }
+
+    #[test]
+    fn a_line_break_is_refused() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        let args = ["add", &a, "--name", "A\nB", "--email", "a@x"];
+        assert_eq!(odd(&mut t, &args), Exit::Failed);
+        assert!(!t.home().join(".gitconfig-a").exists());
     }
 
     #[test]
@@ -373,6 +605,21 @@ mod tests {
             read(&t, ".ssh/allowed_signers"),
             "a@x namespaces=\"git\" ssh-ed25519 AAAA me\n"
         );
+    }
+
+    #[test]
+    fn signers_that_are_not_utf8_stop_before_the_first_write() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        let ssh = t.home().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA me\n").unwrap();
+        let old = b"# Jos\xe9\njose@x ssh-ed25519 BBBB\n";
+        std::fs::write(ssh.join("allowed_signers"), old).unwrap();
+        let args = ["add", &a, "--name", "A", "--email", "a@x", "--sign"];
+        assert_eq!(odd(&mut t, &args), Exit::Failed);
+        assert_eq!(std::fs::read(ssh.join("allowed_signers")).unwrap(), old);
+        assert!(!t.home().join(".gitconfig-a").exists());
     }
 
     #[test]

@@ -22,6 +22,12 @@ pub fn file_name(os: Os) -> String {
     format!("odd-{TARGET}{suffix}")
 }
 
+/// The numbers of a version, such as `v2026.12.1`.
+fn numbers(tag: &str) -> Option<Vec<u32>> {
+    let version = tag.strip_prefix('v')?;
+    version.split('.').map(|n| n.parse().ok()).collect()
+}
+
 /// Replaces `binary` with the binary of the latest release, after it checks
 /// the SHA-256 against `SHA256SUMS`.
 pub fn run(ctx: &mut Ctx<'_>, binary: &Path) -> Result<Exit> {
@@ -31,7 +37,10 @@ pub fn run(ctx: &mut Ctx<'_>, binary: &Path) -> Result<Exit> {
         bail!("GitHub gave no release");
     };
     let current = format!("v{}", env!("CARGO_PKG_VERSION"));
-    if tag == current {
+    let Some(newest) = numbers(tag) else {
+        bail!("odd cannot read the version {tag} of the latest release");
+    };
+    if Some(newest) <= numbers(&current) {
         ctx.say(&format!("odd {} is the latest.", crate::version::LONG));
         return Ok(Exit::Done);
     }
@@ -54,22 +63,49 @@ pub fn run(ctx: &mut Ctx<'_>, binary: &Path) -> Result<Exit> {
         return Ok(Exit::Done);
     }
     let new = binary.with_file_name(format!("{file}.new"));
-    std::fs::write(&new, &bytes).with_context(|| format!("could not write {}", new.display()))?;
+    let done = std::fs::write(&new, &bytes)
+        .with_context(|| format!("could not write {}", new.display()))
+        .and_then(|()| replace(binary, &new, ctx.host.os, &|a, b| std::fs::rename(a, b)));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    done?;
+    ctx.say(&format!("odd is now {tag}."));
+    Ok(Exit::Done)
+}
+
+/// Puts the file `new` in the place of `binary`. When it fails, the old binary
+/// is in its place. `rename` is [`std::fs::rename`], and a test makes it fail.
+fn replace(
+    binary: &Path,
+    new: &Path,
+    os: Os,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
     }
-    if ctx.host.os == Os::Windows {
-        // Windows cannot overwrite a running binary, but it can rename it.
-        // The next start of odd deletes the old one.
-        let old = binary.with_file_name("odd.old.exe");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(binary, &old).context("could not move the running odd aside")?;
+    if os != Os::Windows {
+        return rename(new, binary).context("could not put the new odd in place");
     }
-    std::fs::rename(&new, binary).context("could not put the new odd in place")?;
-    ctx.say(&format!("odd is now {tag}."));
-    Ok(Exit::Done)
+    // Windows cannot overwrite a running binary, but it can rename it.
+    // The next start of odd deletes the old one.
+    let old = binary.with_file_name("odd.old.exe");
+    let _ = std::fs::remove_file(&old);
+    rename(binary, &old).context("could not move the running odd aside")?;
+    let Err(e) = rename(new, binary) else {
+        return Ok(());
+    };
+    if rename(&old, binary).is_err() {
+        bail!(
+            "could not put the new odd in place: {e}. The old odd is now {}. Give it the name {} again",
+            old.display(),
+            binary.display()
+        );
+    }
+    Err(e).context("could not put the new odd in place, so the old one stays")
 }
 
 #[cfg(test)]
@@ -116,6 +152,23 @@ mod tests {
     }
 
     #[test]
+    fn an_older_release_changes_nothing() {
+        let mut t = TestCtx::new(Os::Linux);
+        release(&t, "v2020.1.0", b"older", &sha256_hex(b"older"));
+        let bin = binary(&t);
+        assert_eq!(run(&mut t.ctx(), &bin).unwrap(), Exit::Done);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old binary");
+        assert!(t.output().contains("is the latest"), "{}", t.output());
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(numbers("v2026.12.0") > numbers("v2026.9.3"));
+        assert!(numbers("v2027.1.0") > numbers("v2026.12.10"));
+        assert_eq!(numbers("nightly"), None);
+    }
+
+    #[test]
     fn a_bad_checksum_changes_nothing() {
         let mut t = TestCtx::new(Os::Linux);
         release(
@@ -149,6 +202,34 @@ mod tests {
             std::fs::read(bin.with_file_name("odd.old.exe")).unwrap(),
             b"old binary"
         );
+    }
+
+    #[test]
+    fn windows_puts_the_old_binary_back_when_the_new_one_fails() {
+        let t = TestCtx::new(Os::Windows);
+        let bin = binary(&t);
+        let new = bin.with_file_name("x.new");
+        std::fs::write(&new, b"new binary").unwrap();
+        let rename = |a: &Path, b: &Path| {
+            if a == new {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::rename(a, b)
+        };
+        assert!(replace(&bin, &new, Os::Windows, &rename).is_err());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old binary");
+        assert!(!bin.with_file_name("odd.old.exe").exists());
+    }
+
+    #[test]
+    fn a_failed_update_leaves_no_new_file() {
+        let mut t = TestCtx::new(Os::Linux);
+        release(&t, "v2099.1.0", b"new", &sha256_hex(b"new"));
+        // A directory in the place of the binary makes the rename fail.
+        let bin = t.dir.path().join("odd");
+        std::fs::create_dir_all(bin.join("x")).unwrap();
+        assert!(run(&mut t.ctx(), &bin).is_err());
+        assert_eq!(std::fs::read_dir(t.dir.path()).unwrap().count(), 1);
     }
 
     #[test]
