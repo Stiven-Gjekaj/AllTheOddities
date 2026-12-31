@@ -45,6 +45,9 @@ impl Oddity for Carry {
                 ),
         )
     }
+    fn locks_later(&self) -> bool {
+        true
+    }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("send", a)) => {
@@ -186,6 +189,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
     {
         bail!("Taildrop could not receive the files");
     }
+    let _lock = (!ctx.dry_run).then(|| state::lock(ctx));
     let tars: Vec<PathBuf> = std::fs::read_dir(&staging)
         .map(|rd| {
             rd.flatten()
@@ -418,5 +422,15 @@ mod tests {
         let out = t.output();
         assert!(!out.contains("Sent to"), "{out}");
         assert!(!out.contains("are in your home directory"), "{out}");
+    }
+
+    #[test]
+    fn receive_waits_for_the_files_with_no_lock() {
+        // Another odd can make changes while receive waits for the network.
+        let mut t = host();
+        let _other = state::lock(&mut t.ctx());
+        assert!(super::Carry.locks_later());
+        odd(&mut t, &["send", "laptop"]);
+        assert!(!t.output().contains("waits for it"), "{}", t.output());
     }
 }

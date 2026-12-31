@@ -96,6 +96,29 @@ pub fn read_text(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Waits until no other `odd` of this person makes changes, and keeps the next
+/// one waiting until the result goes away. Two runs at the same time would
+/// read the same old text, and the second write would lose the first change.
+/// A host that has no locks gives none, and the run goes on.
+pub fn lock(ctx: &mut Ctx<'_>) -> Option<std::fs::File> {
+    // The home directory needs no new file, and is the same under sudo.
+    #[cfg(unix)]
+    let file = std::fs::File::open(&ctx.home).ok()?;
+    // Windows locks a file only.
+    #[cfg(not(unix))]
+    let file = {
+        std::fs::create_dir_all(&ctx.state_dir).ok()?;
+        let path = ctx.state_dir.join("odd.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true).open(path).ok()?
+    };
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+        ctx.say("Another odd makes changes now. This one waits for it.");
+        file.lock().ok()?;
+    }
+    Some(file)
+}
+
 fn path_of(ctx: &Ctx<'_>, oddity: &str) -> PathBuf {
     ctx.state_dir.join(format!("{oddity}.json"))
 }

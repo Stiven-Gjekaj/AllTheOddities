@@ -54,6 +54,12 @@ pub trait Oddity: Sync {
         false
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> anyhow::Result<Exit>;
+    /// True when a run can wait for a long time before its first change. Then
+    /// `run` calls [`crate::state::lock`] after the wait, and `odd` does not
+    /// do it before `run`.
+    fn locks_later(&self) -> bool {
+        false
+    }
     /// Reverts one `Undo::Call` step that this oddity recorded.
     fn undo_call(&self, action: &str, _arg: &str, _ctx: &mut Ctx<'_>) -> anyhow::Result<()> {
         anyhow::bail!("odd {} has no undo step named {action}", self.name())
@@ -143,7 +149,10 @@ pub fn dispatch(argv: Vec<OsString>, ctx: &mut Ctx<'_>, oddities: &[&dyn Oddity]
         ctx.say("odd does not know your home directory. Set HOME to its full path.");
         return Exit::Failed;
     }
-    if sub.get_flag("undo") {
+    let undo = sub.get_flag("undo");
+    let locks = oddity.can_undo() && (undo || !oddity.locks_later());
+    let _lock = (locks && !ctx.dry_run).then(|| crate::state::lock(ctx));
+    if undo {
         return run_undo(*oddity, &shown, ctx);
     }
     ctx.system_change = oddity.needs_admin(sub, ctx);
@@ -554,5 +563,48 @@ mod tests {
         let mut ctx = t.ctx();
         ctx.home = std::path::PathBuf::new();
         assert_eq!(dispatch(argv(&["list"]), &mut ctx, &[&p]), Exit::Done);
+    }
+
+    /// Reads a number, and writes the next one.
+    struct Counter;
+
+    impl Oddity for Counter {
+        fn name(&self) -> &'static str {
+            "counter"
+        }
+        fn summary(&self) -> &'static str {
+            "A test oddity."
+        }
+        fn hosts(&self) -> &'static [Os] {
+            ALL
+        }
+        fn run(&self, _m: &clap::ArgMatches, ctx: &mut Ctx<'_>) -> anyhow::Result<Exit> {
+            let path = ctx.home.join("number");
+            let number: u32 = std::fs::read_to_string(&path)?.parse()?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            ctx.write_file(&path, &(number + 1).to_string())?;
+            Ok(Exit::Done)
+        }
+    }
+
+    #[test]
+    fn two_runs_at_the_same_time_lose_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("number"), "0").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut t = TestCtx::new(Os::Linux);
+                    for _ in 0..10 {
+                        let mut ctx = t.ctx();
+                        ctx.home = dir.path().to_owned();
+                        ctx.state_dir = dir.path().join("state");
+                        dispatch(argv(&["counter"]), &mut ctx, &[&Counter]);
+                    }
+                });
+            }
+        });
+        let number = std::fs::read_to_string(dir.path().join("number")).unwrap();
+        assert_eq!(number, "40");
     }
 }
