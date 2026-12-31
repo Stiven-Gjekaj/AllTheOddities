@@ -1,8 +1,10 @@
 //! `odd share`: serve a file or a folder on the local network until Ctrl+C.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command, value_parser};
@@ -11,6 +13,15 @@ use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
 use crate::oddity::Oddity;
+
+/// The largest request that the server reads.
+const HEAD_LIMIT: usize = 16 * 1024;
+/// The time that a client has to send its request.
+const HEAD_TIME: Duration = Duration::from_secs(10);
+/// The time that a client can take no byte of an answer.
+const WRITE_TIME: Duration = Duration::from_secs(30);
+/// The number of connections that the server answers at the same time.
+const CONNECTIONS: usize = 64;
 
 /// `odd share`.
 pub struct Share;
@@ -92,12 +103,45 @@ fn lan_ip() -> String {
 pub fn serve(listener: TcpListener, root: &Path, token: &str) {
     // The check that a path stays inside the root compares real paths.
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    // Each connection holds one copy of this until it ends.
+    let open = Arc::new(());
     for stream in listener.incoming().flatten() {
+        if Arc::strong_count(&open) > CONNECTIONS {
+            continue;
+        }
+        let one = Arc::clone(&open);
         let root = root.to_owned();
         let token = token.to_owned();
-        std::thread::spawn(move || {
+        // With no free thread, the connection closes and the server goes on.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _one = one;
             let _ = answer(stream, &root, &token);
         });
+    }
+}
+
+/// The request up to the empty line after the headers. None when it is too
+/// long or too slow.
+fn head(mut s: &TcpStream, limit: usize, time: Duration) -> std::io::Result<Option<String>> {
+    let end = Instant::now() + time;
+    let mut head = Vec::new();
+    let mut part = [0u8; 1024];
+    loop {
+        // A client that sends one byte at a time gets no more time.
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        s.set_read_timeout(Some(left))?;
+        let n = s.read(&mut part)?;
+        head.extend_from_slice(&part[..n]);
+        if head.len() > limit {
+            return Ok(None);
+        }
+        let ends = |mark: &[u8]| head.windows(mark.len()).any(|w| w == mark);
+        if n == 0 || ends(b"\r\n\r\n") || ends(b"\n\n") {
+            return Ok(Some(String::from_utf8_lossy(&head).into_owned()));
+        }
     }
 }
 
@@ -115,14 +159,11 @@ fn not_found(s: &TcpStream) -> std::io::Result<()> {
 }
 
 fn answer(stream: TcpStream, root: &Path, token: &str) -> Result<()> {
-    let mut reader = BufReader::new(&stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    // Read the headers, and ignore them.
-    let mut header = String::new();
-    while reader.read_line(&mut header)? > 2 && header.len() < 16 * 1024 {
-        header.clear();
-    }
+    stream.set_write_timeout(Some(WRITE_TIME))?;
+    let Some(head) = head(&stream, HEAD_LIMIT, HEAD_TIME)? else {
+        return Ok(());
+    };
+    let line = head.lines().next().unwrap_or_default();
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if method != "GET" {
@@ -270,8 +311,6 @@ fn page(entries: &[(String, bool)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-
     const TOKEN: &str = "00112233445566778899aabbccddeeff";
 
     /// A server on a free port of 127.0.0.1 for `root`. Gives its port.
@@ -368,6 +407,58 @@ mod tests {
         );
         assert_eq!(get(port, &format!("/{TOKEN}/sub/c.txt")).0, 404);
         assert!(get(port, &format!("/{TOKEN}/")).1.contains("a%20b.txt"));
+    }
+
+    #[test]
+    fn a_request_that_is_too_long_ends_the_connection() {
+        let (_d, root) = folder();
+        let port = start(&root);
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let part = vec![b'a'; 1 << 20];
+        let sent = (0..64).take_while(|_| s.write_all(&part).is_ok()).count();
+        assert!(sent < 64, "the server took {sent} MiB");
+    }
+
+    #[test]
+    fn a_request_that_is_too_slow_ends_the_connection() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = l.accept().unwrap().0;
+        // One byte at a time, and each one comes long before the limit.
+        std::thread::spawn(move || {
+            while client.write_all(b"a").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let got = head(&server, HEAD_LIMIT, Duration::from_millis(200));
+        assert!(!matches!(got, Ok(Some(_))), "{got:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn many_open_connections_do_not_stop_the_server() {
+        let (_d, root) = folder();
+        let port = start(&root);
+        let connect = || std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut held: Vec<_> = (0..CONNECTIONS).map(|_| connect()).collect();
+        // The server closes one more connection with no answer.
+        let mut more = connect();
+        let _ = more.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut byte = [0u8; 1];
+        assert!(matches!(more.read(&mut byte), Ok(0)));
+        // When the others end, it answers again.
+        held.clear();
+        let path = format!("/{TOKEN}/a%20b.txt");
+        let again = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut s = connect();
+            let mut text = String::new();
+            let _ = write!(s, "GET {path} HTTP/1.1\r\n\r\n");
+            let _ = s.read_to_string(&mut text);
+            text.ends_with("hello")
+        });
+        assert!(again);
     }
 
     #[test]
