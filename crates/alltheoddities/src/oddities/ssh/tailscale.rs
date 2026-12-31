@@ -10,6 +10,7 @@ use crate::host::Os;
 use crate::state::{self, Undo};
 
 use super::NAME;
+use super::interrupt::Hold;
 
 /// The CLI inside the app of the macOS package. The package does not put
 /// it on PATH.
@@ -295,6 +296,22 @@ fn start_daemon(ctx: &mut Ctx<'_>, cli: &str) -> Result<()> {
 struct KeyFile {
     dir: PathBuf,
     file: PathBuf,
+    _hold: Hold,
+}
+
+/// Deletes the key folders that older runs left. The name has the number of
+/// the process, and one `odd ssh` runs at a time.
+pub fn delete_old_keys(ctx: &mut Ctx<'_>) {
+    let Ok(entries) = std::fs::read_dir(&ctx.state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry.file_name().to_string_lossy().starts_with("key-");
+        if old && let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            let path = entry.path();
+            ctx.say(&format!("odd could not delete {}: {e}", path.display()));
+        }
+    }
 }
 
 impl KeyFile {
@@ -303,7 +320,11 @@ impl KeyFile {
         let file = dir.join("authkey");
         let _ = std::fs::remove_dir_all(&dir);
         ctx.make_private_dir(&dir)?;
-        let guard = KeyFile { dir, file };
+        let guard = KeyFile {
+            dir,
+            file,
+            _hold: Hold::start(),
+        };
         if ctx.host.os == Os::Windows {
             // The key gets the rights of the folder from its first moment.
             let user = ctx.env.get("USERNAME").cloned().unwrap_or_default();
@@ -878,6 +899,22 @@ mod tests {
         let left = std::fs::read_dir(t.state_dir()).unwrap();
         let mut names = left.map(|f| f.unwrap().file_name().into_string().unwrap());
         assert!(!names.any(|n| n.starts_with("key-")));
+    }
+
+    #[test]
+    fn a_run_deletes_the_key_folders_of_older_runs() {
+        let mut t = host(Os::Linux);
+        let old = t.state_dir().join("key-1");
+        let other = t.state_dir().join("keys.json");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("authkey"), KEY).unwrap();
+        std::fs::write(&other, "").unwrap();
+        t.ask.push("");
+        odd(&mut t, &["--dry-run"]);
+        assert!(old.exists());
+        t.ask.push("");
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        assert!(!old.exists() && other.exists());
     }
 
     #[test]

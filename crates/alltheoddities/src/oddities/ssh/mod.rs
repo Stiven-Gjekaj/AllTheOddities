@@ -4,6 +4,7 @@
 //! in (let other computers connect to this one), and Tailscale (reach this
 //! computer from anywhere). With no part flag, `odd ssh` asks about each.
 
+pub mod interrupt;
 pub mod keys;
 pub mod keys_only;
 pub mod out;
@@ -228,6 +229,9 @@ impl Oddity for Ssh {
             ctx.say("This part of odd ssh needs an administrator. It changed nothing.");
             say_again(m, parts, ctx);
             return Ok(Exit::NeedsAdmin);
+        }
+        if !ctx.dry_run {
+            tailscale::delete_old_keys(ctx);
         }
         let mut exit = Exit::Done;
         if parts.out {
