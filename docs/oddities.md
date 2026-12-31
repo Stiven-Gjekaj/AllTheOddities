@@ -207,7 +207,8 @@ turns on the ones that are off. `--only <name>` selects tweaks, and
 | Linux | inotify-watches | yes | `fs.inotify.max_user_watches = 524288` in `/etc/sysctl.d/90-odd.conf`, then `sysctl -p` for that file |
 
 A higher number of watches and a faster key repeat stay as they are. On macOS,
-run `apply` without `sudo`, because `sudo` changes the settings of root.
+run `apply` and `--undo` without `sudo`, because `sudo` changes the settings of
+root. With `sudo`, `odd` changes nothing and exits 2.
 
 Undo puts back each value before, or deletes a value that did not exist. It
 keeps a value that changed again after `odd` set it.
@@ -324,7 +325,8 @@ does not touch the other files that Taildrop gives it, and names them.
   that you did not apply go to `carry/earlier`.
 - When you run `receive` first and `--apply` later, a file in your home
   directory that is newer than the one that came stays.
-- A file keeps its mode. A file in `.ssh` is for you only.
+- A new program can still run, and a file that was for you only stays so. A
+  file that is there keeps its own mode. A file in `.ssh` is for you only.
 - A private key that is there stays. The one that came goes to
   `carry/not-copied`, and `odd` names it. So the record holds no private key.
 - When `odd` did not copy each file, it names each one, keeps it in

@@ -143,6 +143,9 @@ What each oddity cannot do on each host, and what the tests do not cover.
 
 - Both computers need Tailscale on the same tailnet. On Linux,
   `tailscale file get` needs `sudo`, or `tailscale set --operator=$USER`.
+- `odd` packs the target of a link. A folder with a link that has no target, or
+  with a link to a folder above it, can make `tar` fail on Linux. Then name
+  the files, and not the folder.
 - After a receive with no `--apply`, the unpacked files stay in the staging
   folder, which only you can read. So do the files in `earlier` and
   `not-copied`. Delete them when you do not need them.
