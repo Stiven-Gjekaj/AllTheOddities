@@ -308,14 +308,20 @@ fn undo_one(
             let Some(text) = read_text(path)? else {
                 return Ok(());
             };
-            if !crate::block::contains(&text, name, comment) {
-                return Ok(());
+            let mut left = text.clone();
+            while crate::block::contains(&left, name, comment) {
+                left = crate::block::remove(&left, name, comment);
             }
-            let left = crate::block::remove(&text, name, comment);
             if *made && left.trim().is_empty() {
                 return ctx.remove_file(path);
             }
-            ctx.write_file(path, &left)
+            if left != text {
+                ctx.write_file(path, &left)?;
+            }
+            if let Some(marker) = crate::block::lone_marker(&left, name, comment) {
+                bail!("the line `{marker}` has no partner. Delete it and the lines of odd by hand");
+            }
+            Ok(())
         }
         Undo::RestoreFile {
             path,
@@ -775,5 +781,34 @@ mod tests {
         let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         assert_eq!(report.skipped.len(), 1, "{report:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"key one\nmine\n");
+    }
+
+    #[test]
+    fn undo_says_when_a_block_with_no_end_marker_is_left() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"a\n");
+        put_block(&mut t, &path, "one").unwrap();
+        let cut = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("# <<< odd x <<<\n", "mine\n");
+        std::fs::write(&path, &cut).unwrap();
+        put_block(&mut t, &path, "two").unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut);
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert!(report.skipped[0].contains(">>> odd x"), "{report:?}");
+    }
+
+    #[test]
+    fn undo_removes_each_copy_of_the_block() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"a\n");
+        put_block(&mut t, &path, "one").unwrap();
+        let twice =
+            std::fs::read_to_string(&path).unwrap() + &crate::block::upsert("", "x", "two", "#");
+        std::fs::write(&path, twice).unwrap();
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        let left = std::fs::read_to_string(&path).unwrap();
+        assert!(left.starts_with('a') && !left.contains("odd"), "{left:?}");
     }
 }

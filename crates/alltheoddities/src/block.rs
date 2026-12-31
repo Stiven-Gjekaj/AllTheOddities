@@ -152,6 +152,16 @@ pub fn contains(text: &str, name: &str, comment: &str) -> bool {
     Lines::parse(text).find(name, comment).is_some()
 }
 
+/// A marker of the block `name` in a text with no full block of this name.
+/// The person deleted the other marker.
+pub fn lone_marker(text: &str, name: &str, comment: &str) -> Option<String> {
+    let (open, close) = markers(name, comment);
+    text.lines()
+        .map(str::trim)
+        .find(|l| *l == open || *l == close)
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
