@@ -343,13 +343,17 @@ impl Drop for KeyFile {
     }
 }
 
+/// The JSON answer of the CLI. Null when it gives none.
+fn json(ctx: &Ctx<'_>, cli: &str, args: &[&str]) -> serde_json::Value {
+    ctx.query(cli, args)
+        .ok()
+        .and_then(|o| serde_json::from_str(&o.stdout).ok())
+        .unwrap_or_default()
+}
+
 /// The state of tailscaled, such as `Running` or `NeedsLogin`.
 fn backend_state(ctx: &Ctx<'_>, cli: &str) -> String {
-    let status = ctx
-        .query(cli, &["status", "--json"])
-        .ok()
-        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
-        .unwrap_or_default();
+    let status = json(ctx, cli, &["status", "--json"]);
     let state = status["BackendState"].as_str().unwrap_or_default();
     // A computer that is on a tailnet has no state of its own until its first
     // answer from the tailnet, so with no network it never has one.
@@ -376,10 +380,7 @@ fn undo_steps(cli: &str, state: &str, ssh_was_off: bool) -> Vec<Undo> {
 
 /// True when the settings say that Tailscale SSH is off.
 fn ssh_is_off(ctx: &Ctx<'_>, cli: &str) -> bool {
-    ctx.query(cli, &["debug", "prefs"])
-        .ok()
-        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
-        .is_some_and(|v| v["RunSSH"] == false)
+    json(ctx, cli, &["debug", "prefs"])["RunSSH"] == false
 }
 
 /// Joins the tailnet, and prints how to connect.
