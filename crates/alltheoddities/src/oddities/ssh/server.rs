@@ -27,7 +27,7 @@ pub fn config_path(ctx: &Ctx<'_>) -> PathBuf {
     }
 }
 
-fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
+pub(super) fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     let out = ctx.change(program, args)?;
     if !out.success() {
         bail!("{program} {} failed: {}", args.join(" "), out.reason());

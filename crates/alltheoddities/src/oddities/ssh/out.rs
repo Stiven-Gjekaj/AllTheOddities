@@ -11,6 +11,7 @@ use crate::host::Os;
 use crate::state;
 
 use super::NAME;
+use super::server::run_ok;
 
 /// Does the out part. Gives `Exit::Failed` when GitHub does not accept the key.
 pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
@@ -84,11 +85,18 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     }
 
     // 4. The agent.
-    agent(ctx, &key)?;
+    let mut good = true;
+    if let Err(e) = agent(ctx, &key) {
+        ctx.say(&format!("odd {NAME}: {e:#}"));
+        good = false;
+    }
 
     // 5. Git on Windows.
-    if os == Os::Windows {
-        git_ssh(ctx)?;
+    if os == Os::Windows
+        && let Err(e) = git_ssh(ctx)
+    {
+        ctx.say(&format!("odd {NAME}: {e:#}"));
+        good = false;
     }
 
     // 6. GitHub.
@@ -113,7 +121,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     let text = format!("{}{}", out.stdout, out.stderr);
     if text.contains("successfully authenticated") {
         ctx.say("GitHub accepts the key.");
-        Ok(Exit::Done)
+        Ok(if good { Exit::Done } else { Exit::Failed })
     } else {
         ctx.say("GitHub does not accept the key yet:");
         ctx.say(text.trim());
@@ -202,12 +210,10 @@ fn agent(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
                     .query("sc", &["qc", "ssh-agent"])
                     .is_ok_and(|o| o.stdout.contains("DISABLED"));
                 if ctx.is_admin {
-                    ctx.change("sc", &["config", "ssh-agent", "start=", "auto"])?;
-                    ctx.change("sc", &["start", "ssh-agent"])?;
-                    ctx.say("The ssh-agent service runs, and starts with Windows.");
-                } else if !disabled {
-                    ctx.change("sc", &["start", "ssh-agent"])?;
-                } else {
+                    run_ok(ctx, "sc", &["config", "ssh-agent", "start=", "auto"])?;
+                    run_ok(ctx, "sc", &["start", "ssh-agent"])?;
+                    ctx.done("The ssh-agent service runs, and starts with Windows.");
+                } else if disabled || !ctx.change("sc", &["start", "ssh-agent"])?.success() {
                     ctx.say("The ssh-agent service is off. Run odd ssh --out one time as an administrator to turn it on.");
                     return Ok(());
                 }
@@ -247,12 +253,9 @@ fn git_ssh(ctx: &mut Ctx<'_>) -> Result<()> {
         NAME,
         &["git", "config", "--global", "core.sshCommand"],
         ("git", undo.map(String::from).to_vec()),
-        &mut |ctx| {
-            ctx.change("git", &["config", "--global", "core.sshCommand", &ssh])
-                .map(|_| ())
-        },
+        &mut |ctx| run_ok(ctx, "git", &["config", "--global", "core.sshCommand", &ssh]),
     )?;
-    ctx.say(&format!("Git uses {ssh} now."));
+    ctx.done(&format!("Git uses {ssh} now."));
     Ok(())
 }
 
@@ -291,6 +294,8 @@ mod tests {
 
     const OK_TEXT: &str =
         "Hi you! You've successfully authenticated, but GitHub does not provide shell access.";
+
+    const WINDOWS_SSH: &str = "C:/Windows/System32/OpenSSH/ssh.exe";
 
     fn odd(t: &mut TestCtx, args: &[&str]) -> Exit {
         let argv = ["odd", "ssh", "--out"]
@@ -331,6 +336,11 @@ mod tests {
             "git",
             &["config", "--global", "core.sshCommand"],
             Output::fail(1, ""),
+        );
+        t.runner.answer(
+            "git",
+            &["config", "--global", "core.sshCommand", WINDOWS_SSH],
+            Output::ok(""),
         );
         t.runner
             .answer("git", &["config", "--global", "--unset"], Output::ok(""));
@@ -464,11 +474,6 @@ mod tests {
     fn the_key_path_has_forward_slashes() {
         let mut t = host(Os::Windows);
         t.runner.with_path(&["git"]);
-        t.runner.answer(
-            "git",
-            &["config", "--global", "core.sshCommand", "C:"],
-            Output::ok(""),
-        );
         odd(&mut t, &["--key", r"C:\Users\you\.ssh\id_ed25519"]);
         assert!(
             config(&t).contains("IdentityFile \"C:/Users/you/.ssh/id_ed25519\"\n"),
@@ -505,11 +510,6 @@ mod tests {
     fn windows_sets_git_ssh_only_when_unset() {
         let mut t = host(Os::Windows);
         t.runner.with_path(&["git"]);
-        t.runner.answer(
-            "git",
-            &["config", "--global", "core.sshCommand", "C:"],
-            Output::ok(""),
-        );
         odd(&mut t, &[]);
         let set = t
             .runner
@@ -532,6 +532,44 @@ mod tests {
                 .iter()
                 .any(|c| c.len() == 5 && c[0] == "git")
         );
+    }
+
+    #[test]
+    fn a_failed_step_on_windows_is_not_a_success() {
+        let stopped = Output::ok("        STATE              : 1  STOPPED\n");
+        let denied = Output {
+            stdout: "[SC] OpenService FAILED 5:\r\n\r\nAccess is denied.\r\n".into(),
+            ..Output::fail(5, "")
+        };
+        let set = ["config", "--global", "core.sshCommand", WINDOWS_SSH];
+
+        let mut t = host(Os::Windows);
+        t.runner.answer("sc", &["query"], stopped.clone());
+        t.runner.answer("sc", &["qc"], Output::ok(""));
+        t.runner.answer("sc", &["config"], Output::ok(""));
+        t.runner.answer("sc", &["start"], denied.clone());
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.output().contains("service runs"), "{}", t.output());
+        assert!(t.output().contains("FAILED 5"), "{}", t.output());
+        assert!(t.output().contains("GitHub accepts"), "{}", t.output());
+
+        let mut t = host(Os::Windows);
+        t.runner.with_path(&["git"]);
+        t.runner
+            .answer("git", &set, Output::fail(255, "could not lock config file"));
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.output().contains("Git uses"), "{}", t.output());
+        assert!(t.output().contains("could not lock"), "{}", t.output());
+
+        // A person who is no administrator may not start the service.
+        let mut t = host(Os::Windows);
+        t.is_admin = false;
+        t.runner.answer("sc", &["query"], stopped);
+        t.runner.answer("sc", &["qc"], Output::ok(""));
+        t.runner.answer("sc", &["start"], denied);
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        assert!(t.output().contains("administrator"), "{}", t.output());
+        assert!(!t.runner.calls().iter().any(|c| c[0] == "ssh-add"));
     }
 
     #[test]
