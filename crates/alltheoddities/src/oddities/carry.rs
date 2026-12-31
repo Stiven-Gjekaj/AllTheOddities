@@ -1,6 +1,7 @@
 //! `odd carry`: send settings files to another computer of the tailnet.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -336,10 +337,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     let came = if new { None } else { modified(&files_dir) };
     let mut kept = Vec::new();
     for r in &rels {
-        if came.is_some() && modified(&home.join(r)) > came {
-            let why = "it changed after the files came. Send them again to replace it";
-            kept.push(format!("{}: {why}", r.display()));
-        } else if let Err(why) = apply_file(ctx, &files_dir.join(r), &home.join(r)) {
+        if let Err(why) = apply_file(ctx, &files_dir.join(r), &home.join(r), came) {
             kept.push(format!("{}: {why:#}", r.display()));
         }
     }
@@ -361,13 +359,14 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
 }
 
 /// The time of the last change of a file. None when there is no file.
-fn modified(path: &Path) -> Option<std::time::SystemTime> {
+fn modified(path: &Path) -> Option<SystemTime> {
     path.metadata().and_then(|m| m.modified()).ok()
 }
 
 /// Copies one file that came into the home directory. An error is the reason
-/// why the old file stays.
-fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path) -> Result<()> {
+/// why the old file stays. With `came`, a file that changed after that time
+/// stays.
+fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path, came: Option<SystemTime>) -> Result<()> {
     if from.is_symlink() {
         bail!("it is a link, and its text did not come");
     }
@@ -377,6 +376,9 @@ fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path) -> Result<()> {
     let before = state::read_text(to)?;
     if before.as_ref() == Some(&text) {
         return Ok(());
+    }
+    if came.is_some() && modified(to) > came {
+        bail!("it changed after the files came. Send them again to replace it");
     }
     let step = Undo::RestoreFile {
         path: to.to_owned(),
@@ -649,7 +651,7 @@ mod tests {
         odd(&mut t, &["receive"]);
         let config = t.home().join(".gitconfig");
         put(&config, b"mine\n");
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
         let file = std::fs::File::options().write(true).open(&config).unwrap();
         file.set_modified(later).unwrap();
         assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
@@ -752,5 +754,18 @@ mod tests {
         assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
         assert!(!t.output().contains("._"), "{}", t.output());
         assert!(!t.home().join("._.zshrc").exists());
+    }
+
+    #[test]
+    fn a_newer_file_with_the_same_text_is_done() {
+        let mut t = host();
+        came(&t, TAR, ".zshrc=same");
+        odd(&mut t, &["receive"]);
+        let to = t.home().join(".zshrc");
+        put(&to, b"same\n");
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&to).unwrap();
+        file.set_modified(later).unwrap();
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
     }
 }
