@@ -1,5 +1,6 @@
 //! `odd share`: serve a file or a folder on the local network until Ctrl+C.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -58,6 +59,15 @@ impl Oddity for Share {
         let root =
             std::fs::canonicalize(&path).with_context(|| format!("{path} does not exist"))?;
         let port = m.get_one::<u16>("port").copied().unwrap_or(0);
+        let hidden = hidden(&root);
+        if !hidden.is_empty() {
+            let names: Vec<_> = hidden.iter().take(3).map(String::as_str).collect();
+            let more = if hidden.len() > 3 { ", and more" } else { "" };
+            ctx.say(&format!(
+                "Warning: this folder has hidden files, and the link shows them too: {}{more}",
+                names.join(", ")
+            ));
+        }
         if ctx.dry_run {
             ctx.say(&format!("would serve {} on port {port}", root.display()));
             return Ok(Exit::Done);
@@ -80,6 +90,34 @@ impl Oddity for Share {
         serve(listener, &root, &token);
         Ok(Exit::Done)
     }
+}
+
+/// The hidden names in a shared folder, such as `.env` and `.git`. It looks at
+/// the top first and at a limited number of names, so a large folder is quick.
+fn hidden(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = VecDeque::from([root.to_owned()]);
+    let mut left = 10_000;
+    while let Some(folder) = folders.pop_front() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if left == 0 || found.len() > 3 {
+                return found;
+            }
+            left -= 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                // macOS puts these in many folders. They hold no secret.
+                if name != ".DS_Store" && name != ".localized" {
+                    let path = entry.path();
+                    let path = path.strip_prefix(root).unwrap_or(&path);
+                    found.push(path.display().to_string());
+                }
+            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push_back(entry.path());
+            }
+        }
+    }
+    found
 }
 
 /// 16 random bytes as hex.
@@ -491,6 +529,34 @@ mod tests {
         let found = IpAddr::from([192, 168, 1, 5]);
         assert_eq!(address(&mut t.ctx(), Some(found)), found);
         assert_eq!(t.output(), "");
+    }
+
+    /// The output of a dry run for `root`.
+    fn dry_run(root: &std::path::Path) -> String {
+        let mut t = TestCtx::new(Os::Linux);
+        let argv = ["odd", "share", "--dry-run"].map(Into::into);
+        let argv = argv.into_iter().chain([root.into()]).collect();
+        let exit = crate::oddity::dispatch(argv, &mut t.ctx(), &[&Share]);
+        assert_eq!(exit, Exit::Done);
+        t.output()
+    }
+
+    #[test]
+    fn a_folder_with_hidden_files_gives_a_warning() {
+        let (_d, root) = folder();
+        std::fs::write(root.join("sub/.env"), "KEY=1").unwrap();
+        let out = dry_run(&root);
+        let name = std::path::Path::new("sub").join(".env");
+        assert!(out.contains("hidden files"), "{out}");
+        assert!(out.contains(&name.display().to_string()), "{out}");
+    }
+
+    #[test]
+    fn a_folder_with_no_hidden_file_gives_no_warning() {
+        let (_d, root) = folder();
+        std::fs::write(root.join(".DS_Store"), "").unwrap();
+        let out = dry_run(&root);
+        assert!(!out.contains("Warning"), "{out}");
     }
 
     #[test]
