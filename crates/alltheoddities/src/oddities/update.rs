@@ -22,6 +22,12 @@ pub fn file_name(os: Os) -> String {
     format!("odd-{TARGET}{suffix}")
 }
 
+/// The numbers of a version, such as `v2026.12.1`.
+fn numbers(tag: &str) -> Option<Vec<u32>> {
+    let version = tag.strip_prefix('v')?;
+    version.split('.').map(|n| n.parse().ok()).collect()
+}
+
 /// Replaces `binary` with the binary of the latest release, after it checks
 /// the SHA-256 against `SHA256SUMS`.
 pub fn run(ctx: &mut Ctx<'_>, binary: &Path) -> Result<Exit> {
@@ -31,7 +37,10 @@ pub fn run(ctx: &mut Ctx<'_>, binary: &Path) -> Result<Exit> {
         bail!("GitHub gave no release");
     };
     let current = format!("v{}", env!("CARGO_PKG_VERSION"));
-    if tag == current {
+    let Some(newest) = numbers(tag) else {
+        bail!("odd cannot read the version {tag} of the latest release");
+    };
+    if Some(newest) <= numbers(&current) {
         ctx.say(&format!("odd {} is the latest.", crate::version::LONG));
         return Ok(Exit::Done);
     }
@@ -113,6 +122,23 @@ mod tests {
         assert_eq!(run(&mut t.ctx(), &bin).unwrap(), Exit::Done);
         assert_eq!(std::fs::read(&bin).unwrap(), b"old binary");
         assert!(t.output().contains("is the latest"), "{}", t.output());
+    }
+
+    #[test]
+    fn an_older_release_changes_nothing() {
+        let mut t = TestCtx::new(Os::Linux);
+        release(&t, "v2020.1.0", b"older", &sha256_hex(b"older"));
+        let bin = binary(&t);
+        assert_eq!(run(&mut t.ctx(), &bin).unwrap(), Exit::Done);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old binary");
+        assert!(t.output().contains("is the latest"), "{}", t.output());
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(numbers("v2026.12.0") > numbers("v2026.9.3"));
+        assert!(numbers("v2027.1.0") > numbers("v2026.12.10"));
+        assert_eq!(numbers("nightly"), None);
     }
 
     #[test]
