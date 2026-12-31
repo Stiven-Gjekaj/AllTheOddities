@@ -394,17 +394,7 @@ fn trust(ctx: &mut Ctx<'_>, ca_pem: &str) -> Result<()> {
             };
             // Undo runs newest first: it removes the file, then updates.
             undo_run(ctx, update, &[])?;
-            let before = state::read_text(&path)?;
-            state::record(
-                ctx,
-                NAME,
-                Undo::RestoreFile {
-                    path: path.clone(),
-                    before,
-                    after_sha256: state::sha256_hex(text.as_bytes()),
-                },
-            )?;
-            ctx.write_file(&path, &text)?;
+            state::write_text(ctx, NAME, &path, &text)?;
             run_ok(ctx, update, &[])?;
         }
     }

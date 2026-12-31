@@ -231,21 +231,6 @@ fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     state::record(ctx, NAME, Undo::run(program, args))
 }
 
-/// Writes a new file, and records that undo deletes it.
-fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
-    let before = state::read_text(path)?;
-    state::record(
-        ctx,
-        NAME,
-        Undo::RestoreFile {
-            path: path.to_owned(),
-            before,
-            after_sha256: state::sha256_hex(text.as_bytes()),
-        },
-    )?;
-    ctx.write_file(path, text)
-}
-
 fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
     // The login starts the command in another folder than this one.
     let program = std::path::Path::new(&command[0]);
@@ -277,7 +262,7 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
                 ctx.change("launchctl", &["unload", "-w", &p])?;
             }
             // Undo runs newest first: unload, then delete the file.
-            write_new(ctx, &path, &text)?;
+            state::write_text(ctx, NAME, &path, &text)?;
             undo_run(ctx, "launchctl", &["unload", "-w", &p])?;
             ctx.change_ok("launchctl", &["load", "-w", &p])?;
             // `launchctl load` can fail with exit code 0.
@@ -296,7 +281,7 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             let unit = unit_name(name);
             // Undo runs newest first: disable, delete the file, reload.
             undo_run(ctx, "systemctl", &["--user", "daemon-reload"])?;
-            write_new(ctx, &path, &text)?;
+            state::write_text(ctx, NAME, &path, &text)?;
             undo_run(ctx, "systemctl", &["--user", "disable", "--now", &unit])?;
             ctx.change_ok("systemctl", &["--user", "daemon-reload"])?;
             if old == Entry::Odd {

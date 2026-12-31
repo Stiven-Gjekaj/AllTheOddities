@@ -9,7 +9,7 @@ use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
 use crate::oddity::Oddity;
-use crate::state::{self, Undo};
+use crate::state;
 
 const NAME: &str = "git";
 
@@ -164,19 +164,12 @@ fn slashes(p: &std::path::Path) -> String {
     git_path(&p.to_string_lossy(), cfg!(windows))
 }
 
-/// Writes a whole file and records how to put back the text before it.
+/// As [`state::write_text`], but a file that has this text gets no step.
 fn write_recorded(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
-    let before = state::read_text(path)?;
-    if before.as_deref() == Some(text) {
+    if state::read_text(path)?.as_deref() == Some(text) {
         return Ok(());
     }
-    let step = Undo::RestoreFile {
-        path: path.to_owned(),
-        before,
-        after_sha256: state::sha256_hex(text.as_bytes()),
-    };
-    state::record(ctx, NAME, step)?;
-    ctx.write_file(path, text)
+    state::write_text(ctx, NAME, path, text)
 }
 
 fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> Result<()> {

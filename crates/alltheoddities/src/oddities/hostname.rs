@@ -151,13 +151,7 @@ fn linux(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
             })
             .collect();
         if new != text {
-            let step = Undo::RestoreFile {
-                path: hosts.clone(),
-                before: Some(text),
-                after_sha256: state::sha256_hex(new.as_bytes()),
-            };
-            state::record(ctx, NAME, step)?;
-            ctx.write_file(&hosts, &new)?;
+            state::write_text(ctx, NAME, &hosts, &new)?;
         }
     }
     ctx.done(&format!("The computer is {name}."));

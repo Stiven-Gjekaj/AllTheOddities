@@ -439,6 +439,17 @@ fn newest<'a>(file: &'a mut File, value: &[String]) -> Option<&'a mut Option<Str
     })
 }
 
+/// Writes a whole file, and records how to put back the text before it.
+pub fn write_text(ctx: &mut Ctx<'_>, oddity: &str, path: &Path, text: &str) -> Result<()> {
+    let step = Undo::RestoreFile {
+        path: path.to_owned(),
+        before: read_text(path)?,
+        after_sha256: sha256_hex(text.as_bytes()),
+    };
+    record(ctx, oddity, step)?;
+    ctx.write_file(path, text)
+}
+
 /// Puts `body` in the managed block `name` of a file, and records how to
 /// revert it: undo removes only the block, and deletes a file that `odd` made
 /// when nothing else is in it. Gives true when the file changed.

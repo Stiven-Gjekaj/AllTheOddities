@@ -290,19 +290,9 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
                 bail!("this kernel has no value {key}");
             };
             let path = ctx.sys_path(SYSCTL_FILE);
-            let old = state::read_text(&path)?;
             let text =
                 format!("# odd tweaks. odd tweaks --undo removes this file.\n{key} = {on}\n");
-            state::record(
-                ctx,
-                NAME,
-                Undo::RestoreFile {
-                    path: path.clone(),
-                    before: old,
-                    after_sha256: state::sha256_hex(text.as_bytes()),
-                },
-            )?;
-            ctx.write_file(&path, &text)?;
+            state::write_text(ctx, NAME, &path, &text)?;
             let file = path.to_string_lossy().into_owned();
             // The kernel keeps a value when its file goes, so undo sets it.
             let undo = vec!["-w".into(), format!("{key}={value}")];
