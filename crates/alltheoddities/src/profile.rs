@@ -18,6 +18,11 @@ pub fn profiles(ctx: &Ctx<'_>, shell: &str) -> Vec<PathBuf> {
     files
 }
 
+/// A value in single quotes for sh. A `'` becomes `'\''`.
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 /// A string in single quotes for fish, which takes `\'` and `\\` there.
 pub fn fish_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))

@@ -67,11 +67,6 @@ pub fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A value in single quotes for sh. A `'` becomes `'\''`.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
     if ctx.host.os == Os::Windows {
         let before = crate::winreg::read(ctx, ENV_KEY, name)?;
@@ -102,7 +97,7 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
         ctx.say(&format!("{name} is set for each new fish shell."));
         return Ok(());
     }
-    let line = format!("export {name}={}", sh_quote(value));
+    let line = format!("export {name}={}", crate::profile::sh_quote(value));
     for file in crate::profile::profiles(ctx, &shell) {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let prefix = format!("export {name}=");
