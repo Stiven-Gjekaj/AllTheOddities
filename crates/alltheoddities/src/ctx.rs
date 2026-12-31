@@ -32,12 +32,21 @@ pub struct Ctx<'a> {
     pub out: &'a mut dyn Write,
 }
 
+/// A path of the system below `root`. The drive letter becomes a folder, so
+/// an absolute path of Windows cannot replace the root.
+pub(crate) fn under(root: &Path, path: &str) -> PathBuf {
+    let parts = path.split(['/', '\\']).map(|p| p.trim_end_matches(':'));
+    let mut full = root.to_path_buf();
+    full.extend(parts.filter(|p| !p.is_empty()));
+    full
+}
+
 impl Ctx<'_> {
     /// The path of a file of the system, such as `/etc/ssh/sshd_config`. A
     /// test puts it under its temporary directory.
     pub fn sys_path(&self, path: &str) -> PathBuf {
         match &self.root {
-            Some(root) => root.join(path.trim_start_matches(['/', '\\'])),
+            Some(root) => under(root, path),
             None => PathBuf::from(path),
         }
     }
@@ -270,5 +279,20 @@ mod tests {
         let path = t.home().join("a/b.txt");
         t.ctx().write_file(&path, "x").unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_windows_path_of_the_system_is_a_path_below_the_root() {
+        let mut t = TestCtx::new(Os::Windows);
+        let root = t.dir.path().join("sys");
+        let path = r"C:\ProgramData\ssh\sshd_config";
+        for p in [t.sys(path), t.ctx().sys_path(path)] {
+            assert!(p.starts_with(&root), "{}", p.display());
+            assert!(
+                p.ends_with("C/ProgramData/ssh/sshd_config"),
+                "{}",
+                p.display()
+            );
+        }
     }
 }

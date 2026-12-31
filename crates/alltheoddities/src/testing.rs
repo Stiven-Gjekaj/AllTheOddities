@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
@@ -194,10 +194,7 @@ impl TestCtx {
 
     /// A path inside the temporary directory, for a file of the system.
     pub fn sys(&self, path: &str) -> PathBuf {
-        self.dir
-            .path()
-            .join("sys")
-            .join(Path::new(path.trim_start_matches(['/', '\\'])))
+        crate::ctx::under(&self.dir.path().join("sys"), path)
     }
 
     pub fn ctx(&mut self) -> Ctx<'_> {
