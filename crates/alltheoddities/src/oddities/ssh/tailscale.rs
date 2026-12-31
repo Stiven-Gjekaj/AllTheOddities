@@ -422,6 +422,7 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     if ctx.host.os == Os::Linux {
         start_daemon(ctx, &cli)?;
     }
+    crate::session::warn(ctx, "a change to Tailscale");
     let before = backend_state(ctx, &cli);
     let ssh_was_off = args.contains(&"--ssh".into()) && ssh_is_off(ctx, &cli);
     let steps = undo_steps(&cli, &before, ssh_was_off);
@@ -915,6 +916,19 @@ mod tests {
         t.ask.push("");
         assert_eq!(odd(&mut t, &[]), Exit::Done);
         assert!(!old.exists() && other.exists());
+    }
+
+    #[test]
+    fn over_ssh_odd_warns_before_the_join() {
+        for connected in [true, false] {
+            let mut t = host(Os::Linux);
+            if connected {
+                t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
+            }
+            t.ask.push(KEY);
+            assert_eq!(odd(&mut t, &[]), Exit::Done);
+            assert_eq!(t.output().contains("Warning"), connected);
+        }
     }
 
     #[test]

@@ -198,6 +198,17 @@ impl Oddity for Ssh {
         (changes(step, "authorized_keys") && (config || skipped.contains(&reload)))
             .then(|| "the SSH server takes no password yet, so odd keeps the keys".to_owned())
     }
+    fn before_undo(&self, ctx: &mut Ctx<'_>) {
+        // The out part changes the connections from this computer only.
+        let of_out = |step: &Undo| match step {
+            Undo::RemoveBlock { .. } => true,
+            Undo::SetValue { program, .. } => program == "git",
+            _ => false,
+        };
+        if state::steps(ctx, NAME).is_ok_and(|steps| !steps.iter().all(of_out)) {
+            crate::session::warn(ctx, "undo of the SSH server or of Tailscale");
+        }
+    }
     fn undo_call(&self, action: &str, _arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
         match action {
             state::RELOAD => server::reload(ctx),
@@ -315,6 +326,43 @@ mod tests {
 
     fn passwords_off(t: &TestCtx) -> bool {
         t.sys("/etc/ssh/sshd_config.d/00-odd.conf").exists()
+    }
+
+    #[test]
+    fn over_ssh_odd_warns_before_a_step_that_can_end_the_connection() {
+        let warned = |t: &TestCtx| t.output().contains("you are connected with SSH");
+        for connected in [true, false] {
+            let mut t = ssh_host();
+            if connected {
+                t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
+            }
+            odd(&mut t, &["--in", "--github-user", "you", "--dry-run"]);
+            assert_eq!(warned(&t), connected, "{}", t.output());
+
+            let from = t.output().len();
+            odd(&mut t, &["--in", "--github-user", "you"]);
+            let run = t.output()[from..].to_owned();
+            assert_eq!(run.contains("connected with SSH"), connected, "{run}");
+            assert!(passwords_off(&t));
+
+            let from = t.output().len();
+            odd(&mut t, &["--undo"]);
+            let undo = t.output()[from..].to_owned();
+            assert_eq!(undo.contains("connected with SSH"), connected, "{undo}");
+        }
+    }
+
+    #[test]
+    fn undo_of_the_out_part_gives_no_warning() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
+        let config = t.home().join(".ssh/config");
+        crate::state::upsert_block(&mut t.ctx(), "ssh", &config, "github", "x", &|_: &str| {
+            false
+        })
+        .unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!t.output().contains("Warning"), "{}", t.output());
     }
 
     #[test]

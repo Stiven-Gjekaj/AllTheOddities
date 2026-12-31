@@ -78,6 +78,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         ctx.say("The SSH server accepts keys only already.");
         return Ok(());
     }
+    crate::session::warn(ctx, "keys-only login");
     ctx.write_file(&path, &new)?;
     if !ctx.dry_run {
         // Win32-OpenSSH of winget is in another folder than the server of
@@ -272,6 +273,7 @@ mod tests {
         t.runner.answer("systemctl", &[], Output::ok(""));
         t.runner.answer("powershell", &[], Output::ok(""));
         t.runner.answer("chown", &[], Output::ok(""));
+        t.runner.answer("ps", &[], Output::ok(""));
         t
     }
 
