@@ -98,7 +98,27 @@ impl Oddity for Firewall {
         if place.rules(ctx, spec)?.is_empty() {
             return Ok(());
         }
+        warn_ssh(ctx, spec);
         run_ok(ctx, place.program(), &place.close(spec))
+    }
+}
+
+/// Warns before a step that closes the port of the present SSH session.
+fn warn_ssh(ctx: &mut Ctx<'_>, spec: &str) {
+    let Some(session) = crate::session::ssh(ctx) else {
+        return;
+    };
+    let same = match session.port {
+        Some(port) => format!("{port}/tcp") == spec,
+        None => spec.ends_with("/tcp"),
+    };
+    if same {
+        let which = match session.port {
+            Some(_) => "This SSH session uses the port",
+            None => "You are in an SSH session, and it can use the port",
+        };
+        ctx.say(&format!("Warning: {which} {spec}. odd closes it now."));
+        ctx.say("Keep this session open until a new SSH connection works.");
     }
 }
 
@@ -153,6 +173,7 @@ fn close_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
         let before = state::steps(ctx, NAME)?;
         let ours = before.iter().any(|s| place.opened(s, spec));
         for rule in rules {
+            warn_ssh(ctx, spec);
             let close = place.close_rule(&rule, spec);
             if !ours {
                 let step = Undo::Run {
@@ -609,6 +630,25 @@ mod tests {
         assert!(!t.output().contains("is closed"), "{}", t.output());
         assert!(!ran(&t, &["firewall-cmd", "--remove-port=22/tcp"]));
         assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
+    }
+
+    #[test]
+    fn a_warning_comes_before_the_port_of_this_ssh_session_closes() {
+        for (session, port, warns) in [
+            ("10.0.0.5 50000 10.0.0.2 22", "22", true),
+            ("10.0.0.5 50000 10.0.0.2 2222", "22", false),
+            ("", "22", false),
+        ] {
+            for args in [vec!["close", port], vec!["--undo"]] {
+                let mut t = linux(true, false);
+                odd(&mut t, &["open", port]);
+                ufw_has(&t, "ufw allow 22/tcp\n");
+                t.env.insert("SSH_CONNECTION".into(), session.into());
+                t.out.clear();
+                odd(&mut t, &args);
+                assert_eq!(t.output().contains("Warning"), warns, "{session} {args:?}");
+            }
+        }
     }
 
     #[test]
