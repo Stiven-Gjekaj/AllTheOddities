@@ -256,7 +256,8 @@ fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()
 }
 
 fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
-    if entry(ctx, name)? == Entry::Other {
+    let old = entry(ctx, name)?;
+    if old == Entry::Other {
         bail!("this computer has an entry {name} that odd did not make. Use another name");
     }
     match ctx.host.os {
@@ -270,11 +271,21 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
                 "{}  <array>\n{args}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n",
                 agent_head(name)
             );
+            let p = path.to_string_lossy().into_owned();
+            if old == Entry::Odd {
+                // launchd keeps the old command of a label that is loaded. A
+                // label that is not loaded gives an error, which is no fault.
+                ctx.change("launchctl", &["unload", "-w", &p])?;
+            }
             // Undo runs newest first: unload, then delete the file.
             write_new(ctx, &path, &text)?;
-            let p = path.to_string_lossy().into_owned();
             undo_run(ctx, "launchctl", &["unload", "-w", &p])?;
             ok(ctx, "launchctl", &["load", "-w", &p])?;
+            // `launchctl load` can fail with exit code 0.
+            let label = format!("com.odd.{name}");
+            if !ctx.dry_run && !ctx.query("launchctl", &["list", &label])?.success() {
+                bail!("launchd did not take {p}");
+            }
         }
         Os::Linux => {
             let path = unit_path(ctx, name);
@@ -290,6 +301,9 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             undo_run(ctx, "systemctl", &["--user", "disable", "--now", &unit])?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
             ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
+            if old == Entry::Odd {
+                ok(ctx, "systemctl", &["--user", "restart", &unit])?;
+            }
         }
         Os::Windows => {
             let value = format!("odd-{name}");
@@ -298,7 +312,10 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             crate::winreg::write(ctx, RUN_KEY, &value, "REG_SZ", &windows_line(command))?;
         }
     }
-    ctx.done(&format!("{name} starts at each login."));
+    ctx.done(&match ctx.host.os {
+        Os::Windows => format!("{name} starts at each login."),
+        _ => format!("{name} runs now, and starts at each login."),
+    });
     Ok(())
 }
 
@@ -693,5 +710,38 @@ mod tests {
             assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
             assert!(t.output().contains("no recorded change"));
         }
+    }
+
+    #[test]
+    fn a_second_add_starts_the_new_command() {
+        let changes = |t: &TestCtx| -> Vec<String> {
+            let calls = t.runner.calls();
+            let last = |c: &Vec<String>| match c[0].as_str() {
+                "launchctl" => c[1].clone(),
+                _ => c[2].clone(),
+            };
+            calls.iter().map(last).filter(|c| c != "list").collect()
+        };
+        let mut t = host(Os::MacOs);
+        odd(&mut t, &["add", "sync", "--", "/bin/a"]);
+        odd(&mut t, &["add", "sync", "--", "/bin/b"]);
+        assert_eq!(changes(&t), ["load", "unload", "load"]);
+
+        let mut t = host(Os::Linux);
+        odd(&mut t, &["add", "sync", "--", "/bin/a"]);
+        assert_eq!(changes(&t), ["daemon-reload", "enable"]);
+        odd(&mut t, &["add", "sync", "--", "/bin/b"]);
+        assert_eq!(changes(&t)[2..], ["daemon-reload", "enable", "restart"]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!unit_path(&t.ctx(), "sync").exists());
+    }
+
+    #[test]
+    fn a_launch_agent_that_does_not_load_is_a_failure() {
+        let mut t = host(Os::MacOs);
+        let gone = Output::fail(113, "Could not find service");
+        t.runner.answer("launchctl", &["list"], gone);
+        assert_eq!(odd(&mut t, &ARGS), Exit::Failed);
+        assert!(!t.output().contains("runs now"), "{}", t.output());
     }
 }
