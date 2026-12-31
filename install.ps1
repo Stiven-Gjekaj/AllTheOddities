@@ -61,6 +61,13 @@ try {
     } elseif ($OddArgs.Count -gt 0) {
         & $exe @OddArgs
         $code = $LASTEXITCODE
+        # 3: odd needs an administrator. This odd is gone after the run, so the
+        # line that it prints cannot work.
+        if ($code -eq 3) {
+            $quoted = $OddArgs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
+            Write-Host 'odd is not installed, so use this line in the PowerShell that runs as administrator:'
+            Write-Host "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) $($quoted -join ' ')"
+        }
     } else {
         $dir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
