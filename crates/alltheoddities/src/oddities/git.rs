@@ -198,7 +198,30 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
             }
         })
         .collect();
-    let profile: PathBuf = ctx.home.join(format!(".gitconfig-{safe}"));
+    // Before the first write, so a file that odd cannot read stops it here.
+    let config = ctx.home.join(".gitconfig");
+    let mut entries = includes(&state::read_text(&config)?.unwrap_or_default());
+    let own = entries.iter().find(|e| e.folder == folder);
+    let own = own.map(|e| e.profile.clone());
+    entries.retain(|e| e.folder != folder);
+    // macOS and Windows see Code and code as one file.
+    let used = |profile: &str| {
+        entries
+            .iter()
+            .any(|e| e.profile.eq_ignore_ascii_case(profile))
+    };
+    // An older odd could give one file to two folders.
+    let profile = match own.filter(|p| !used(p)) {
+        Some(profile) => PathBuf::from(profile),
+        None => (1..)
+            .map(|n| match n {
+                1 => format!(".gitconfig-{safe}"),
+                _ => format!(".gitconfig-{safe}-{n}"),
+            })
+            .map(|file| ctx.home.join(file))
+            .find(|p| !used(&slashes(p)))
+            .context("no free name for the file of this folder")?,
+    };
 
     let mut text = format!(
         "[user]\n\tname = {}\n\temail = {}\n",
@@ -237,10 +260,6 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
     } else {
         "gitdir/i"
     };
-    let config = ctx.home.join(".gitconfig");
-    let old = std::fs::read_to_string(&config).unwrap_or_default();
-    let mut entries = includes(&old);
-    entries.retain(|e| e.folder != folder);
     entries.push(Include {
         kind: kind.into(),
         folder: folder.clone(),
@@ -379,6 +398,64 @@ mod tests {
         odd(&mut t, &["add", &a, "--name", "A2", "--email", "a2@x"]);
         assert_eq!(read(&t, ".gitconfig").matches("[includeIf").count(), 1);
         assert!(read(&t, ".gitconfig-a").contains("A2"));
+    }
+
+    fn add_code(t: &mut TestCtx, parent: &str, name: &str, email: &str) {
+        let f = folder(t, &format!("{parent}/{name}"));
+        let args = ["add", &f, "--name", "Ann", "--email", email];
+        assert_eq!(odd(t, &args), Exit::Done);
+    }
+
+    /// Checks the email that each of the two folders has.
+    fn check_code(t: &mut TestCtx, first: &str, second: &str) {
+        t.out.clear();
+        odd(t, &["list"]);
+        let out = t.output();
+        for line in [
+            format!("personal/{first}/  Ann <home@x>"),
+            format!("office/{second}/  Ann <office@x>"),
+        ] {
+            assert!(out.contains(&line), "{out}");
+        }
+    }
+
+    #[test]
+    fn two_folders_with_the_same_last_name_keep_their_own_email() {
+        let mut t = TestCtx::new(Os::Linux);
+        add_code(&mut t, "personal", "code", "old@x");
+        add_code(&mut t, "office", "code", "office@x");
+        add_code(&mut t, "personal", "code", "home@x");
+        check_code(&mut t, "code", "code");
+        assert!(read(&t, ".gitconfig-code-2").contains("office@x"));
+        assert!(!t.home().join(".gitconfig-code-3").exists());
+    }
+
+    #[test]
+    fn two_names_that_differ_only_in_letter_case_have_two_files() {
+        let mut t = TestCtx::new(Os::MacOs);
+        add_code(&mut t, "personal", "Code", "home@x");
+        add_code(&mut t, "office", "code", "office@x");
+        check_code(&mut t, "Code", "code");
+        assert!(t.home().join(".gitconfig-code-2").exists());
+    }
+
+    #[test]
+    fn a_file_that_an_older_odd_gave_to_two_folders_splits() {
+        let mut t = TestCtx::new(Os::Linux);
+        add_code(&mut t, "personal", "code", "home@x");
+        let office = folder(&t, "office/code");
+        let config = read(&t, ".gitconfig");
+        let mut both = includes(&config);
+        both.push(Include {
+            kind: "gitdir".into(),
+            folder: full_folder(&office).unwrap().0,
+            profile: both[0].profile.clone(),
+        });
+        let body: Vec<String> = both.iter().map(Include::lines).collect();
+        let text = crate::block::upsert(&config, NAME, &body.join("\n"), "#");
+        std::fs::write(t.home().join(".gitconfig"), text).unwrap();
+        add_code(&mut t, "office", "code", "office@x");
+        check_code(&mut t, "code", "code");
     }
 
     #[test]
