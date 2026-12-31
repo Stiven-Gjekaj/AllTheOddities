@@ -49,7 +49,10 @@ sha256() {
 }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+new=$tmp/odd.new
+trap 'rm -rf "$tmp" "$new"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fetch "$base/$file" "$tmp/odd"
 fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS"
@@ -74,7 +77,16 @@ fi
 
 dir=$HOME/.local/bin
 mkdir -p "$dir"
-mv "$tmp/odd" "$dir/odd"
+# Try the new odd before it takes the place of the old one. It is in the same
+# folder, because /tmp can refuse to run a program, and because mv is then one
+# step that cannot stop in the middle.
+new=$dir/.odd.new
+cp "$tmp/odd" "$new"
+if ! "$new" --version >/dev/null; then
+    echo "The new odd does not run on this computer. Nothing is installed." >&2
+    exit 1
+fi
+mv -f "$new" "$dir/odd"
 echo "odd is in $dir/odd."
 "$dir/odd" path add "$dir" --yes || echo "Add $dir to PATH to run odd from any directory." >&2
 "$dir/odd" --version

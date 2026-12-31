@@ -44,6 +44,20 @@ out=$(cat "$root/install.sh" | HOME="$home" sh -s -- ssh --out 2>&1) || fail "ru
 echo "$out" | grep -q "fake odd: ssh --out" || fail "odd did not run with the arguments: $out"
 [ ! -e "$home/.local/bin/odd" ] || fail "run once installed odd"
 
+# a_new_odd_that_does_not_run_keeps_the_old_one
+# Another folder holds this release, because the checksum must be correct.
+mkdir "$release/broken"
+for t in x86_64-apple-darwin aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    printf '#!/bin/sh\necho "no such library" >&2\nexit 7\n' > "$release/broken/odd-$t"
+    echo "$(sum "$release/broken/odd-$t")  odd-$t" >> "$release/broken/SHA256SUMS"
+done
+home="$work/home4"; mkdir -p "$home/.local/bin"
+echo old > "$home/.local/bin/odd"
+if out=$(HOME="$home" ODD_BASE_URL="$ODD_BASE_URL/broken" sh "$root/install.sh" 2>&1); then fail "a broken odd exited 0"; fi
+echo "$out" | grep -q "does not run on this computer" || fail "no message for a broken odd: $out"
+[ "$(cat "$home/.local/bin/odd")" = old ] || fail "a broken odd replaced the old one"
+[ "$(ls -A "$home/.local/bin")" = odd ] || fail "a broken odd stays: $(ls -A "$home/.local/bin")"
+
 # a_bad_checksum_installs_nothing
 # Change the first digit to another digit. A fixed 0 fails one time in 16,
 # when the real checksum starts with 0.
