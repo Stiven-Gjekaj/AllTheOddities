@@ -77,21 +77,17 @@ impl Oddity for Dns {
         let net = network(ctx)?;
         match want {
             None => {
-                let shown = if net.servers.is_empty() {
-                    "the servers of DHCP".to_owned()
-                } else {
-                    net.servers.join(" ")
-                };
+                let shown = words(&net, &net.servers);
                 ctx.say(&format!("{}: {shown}", net.label));
             }
+            Some(list) if list.is_empty() && !net.dhcp => bail!(
+                "{} has a static address and no DHCP, so odd changed nothing. Use odd dns set <address>",
+                net.label
+            ),
             Some(list) => {
                 set(ctx, &net, &list)?;
-                let shown = if list.is_empty() {
-                    "the servers of DHCP".to_owned()
-                } else {
-                    list.join(" ")
-                };
-                ctx.say(&format!("{} uses {shown}.", net.label));
+                let shown = words(&net, &list);
+                ctx.done(&format!("{} uses {shown}.", net.label));
             }
         }
         Ok(Exit::Done)
@@ -116,12 +112,37 @@ pub fn servers(words: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The network in use, and its static servers. No servers means DHCP.
+/// The servers, for the person.
+fn words(net: &Network, servers: &[String]) -> String {
+    if !servers.is_empty() {
+        servers.join(" ")
+    } else if net.dhcp {
+        "the servers of DHCP".to_owned()
+    } else {
+        "no server".to_owned()
+    }
+}
+
+/// A program and its arguments.
+type Line = (&'static str, Vec<String>);
+
+fn cmd(program: &'static str, args: &[&str]) -> Line {
+    (program, args.iter().map(|a| (*a).to_owned()).collect())
+}
+
+/// The network in use, and its static servers. No servers means DHCP, when the
+/// network has it.
 struct Network {
     /// The macOS service, the Linux connection, or the Windows interface index.
     id: String,
     label: String,
     servers: Vec<String>,
+    /// False for a connection with a static address.
+    dhcp: bool,
+    /// The command that reads the servers.
+    query: Line,
+    /// The command that puts back the servers of now.
+    undo: Line,
 }
 
 fn network(ctx: &Ctx<'_>) -> Result<Network> {
@@ -146,7 +167,7 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
                     now.reason()
                 );
             }
-            let servers = now
+            let servers: Vec<String> = now
                 .stdout
                 .lines()
                 .map(str::trim)
@@ -154,9 +175,12 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
                 .map(str::to_owned)
                 .collect();
             Ok(Network {
+                query: cmd("networksetup", &["-getdnsservers", &service]),
+                undo: set_line(ctx.host.os, &service, &servers),
                 id: service.clone(),
                 label: service,
                 servers,
+                dhcp: true,
             })
         }
         Os::Linux => {
@@ -186,31 +210,39 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             let Some(conn) = conn else {
                 bail!("NetworkManager does not manage {dev}");
             };
-            let now = ctx.query(
+            let query = cmd(
                 "nmcli",
                 &[
                     "-g",
-                    "ipv4.dns,ipv4.ignore-auto-dns",
+                    "ipv4.method,ipv4.dns,ipv4.ignore-auto-dns",
                     "connection",
                     "show",
                     &conn,
                 ],
-            )?;
-            let mut lines = now.stdout.lines();
-            let dns = lines.next().unwrap_or("").to_owned();
-            let ignore = lines.next().unwrap_or("no").trim() == "yes";
-            let servers = if ignore {
+            );
+            let now = run(ctx, &query)?;
+            let mut lines = now.lines().map(str::trim);
+            let mut next = || lines.next().unwrap_or_default();
+            let (method, dns, ignore) = (next(), next(), next());
+            // Only DHCP gives servers that `ignore-auto-dns` can ignore. A
+            // connection with a static address uses `ipv4.dns` alone.
+            let dhcp = method == "auto";
+            let servers = if dhcp && ignore != "yes" {
+                Vec::new()
+            } else {
                 dns.split([',', ' '])
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect()
-            } else {
-                Vec::new()
             };
+            let ignore = if ignore == "yes" { "yes" } else { "no" };
             Ok(Network {
+                undo: nmcli_modify(&conn, dns, ignore),
+                query,
                 id: conn.clone(),
                 label: conn,
                 servers,
+                dhcp,
             })
         }
         Os::Windows => {
@@ -219,15 +251,18 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             let Some((index, ns)) = line.split_once('|') else {
                 bail!("odd cannot find the network in use: {}", out.reason());
             };
-            let servers = ns
+            let servers: Vec<String> = ns
                 .split([',', ' '])
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
             Ok(Network {
+                query: cmd("powershell", &["-NoProfile", "-Command", WINDOWS_READ]),
+                undo: set_line(ctx.host.os, index, &servers),
                 id: index.to_owned(),
                 label: format!("The interface {index}"),
                 servers,
+                dhcp: true,
             })
         }
     }
@@ -251,40 +286,57 @@ fn service_of(order: &str, dev: &str) -> Option<String> {
     None
 }
 
-/// The host command that sets `list`, or DHCP when it is empty.
-fn commands(ctx: &Ctx<'_>, net: &Network, list: &[String]) -> Vec<(String, Vec<String>)> {
-    match ctx.host.os {
+/// The answer of a command that only reads.
+fn run(ctx: &Ctx<'_>, (program, args): &Line) -> Result<String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = ctx.query(program, &args)?;
+    if !out.success() {
+        bail!("{program} failed: {}", out.reason());
+    }
+    Ok(out.stdout)
+}
+
+/// Runs a command that changes the host.
+fn change(ctx: &mut Ctx<'_>, (program, args): &Line) -> Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = ctx.change(program, &args)?;
+    if !out.success() {
+        bail!("{program} failed: {}", out.reason());
+    }
+    Ok(())
+}
+
+fn nmcli_modify(conn: &str, dns: &str, ignore: &str) -> Line {
+    cmd(
+        "nmcli",
+        &[
+            "connection",
+            "modify",
+            conn,
+            "ipv4.dns",
+            dns,
+            "ipv4.ignore-auto-dns",
+            ignore,
+        ],
+    )
+}
+
+/// The command that sets the servers of a network, or DHCP when `list` is
+/// empty.
+fn set_line(os: Os, id: &str, list: &[String]) -> Line {
+    match os {
         Os::MacOs => {
-            let mut args = vec!["-setdnsservers".to_owned(), net.id.clone()];
+            let mut args = vec!["-setdnsservers", id];
             if list.is_empty() {
-                args.push("Empty".into());
+                args.push("Empty");
             } else {
-                args.extend(list.iter().cloned());
+                args.extend(list.iter().map(String::as_str));
             }
-            vec![("networksetup".into(), args)]
+            cmd("networksetup", &args)
         }
         Os::Linux => {
             let ignore = if list.is_empty() { "no" } else { "yes" };
-            vec![
-                (
-                    "nmcli".into(),
-                    [
-                        "connection",
-                        "modify",
-                        &net.id,
-                        "ipv4.dns",
-                        &list.join(" "),
-                        "ipv4.ignore-auto-dns",
-                        ignore,
-                    ]
-                    .map(String::from)
-                    .to_vec(),
-                ),
-                (
-                    "nmcli".into(),
-                    ["connection", "up", &net.id].map(String::from).to_vec(),
-                ),
-            ]
+            nmcli_modify(id, &list.join(" "), ignore)
         }
         Os::Windows => {
             let tail = if list.is_empty() {
@@ -293,14 +345,8 @@ fn commands(ctx: &Ctx<'_>, net: &Network, list: &[String]) -> Vec<(String, Vec<S
                 let quoted: Vec<String> = list.iter().map(|ip| format!("'{ip}'")).collect();
                 format!("-ServerAddresses ({})", quoted.join(","))
             };
-            let line = format!(
-                "Set-DnsClientServerAddress -InterfaceIndex {} {tail}",
-                net.id
-            );
-            vec![(
-                "powershell".into(),
-                vec!["-NoProfile".into(), "-Command".into(), line],
-            )]
+            let command = format!("Set-DnsClientServerAddress -InterfaceIndex {id} {tail}");
+            cmd("powershell", &["-NoProfile", "-Command", &command])
         }
     }
 }
@@ -309,17 +355,22 @@ fn set(ctx: &mut Ctx<'_>, net: &Network, list: &[String]) -> Result<()> {
     if net.servers == list {
         return Ok(());
     }
-    // Undo runs newest first, so record the steps of the old servers in the
-    // reverse order.
-    for (program, args) in commands(ctx, net, &net.servers).into_iter().rev() {
+    let up = cmd("nmcli", &["connection", "up", &net.id]);
+    let linux = ctx.host.os == Os::Linux;
+    if linux {
+        // Undo runs newest first, so it starts the connection last.
+        let (program, args) = up.clone();
+        let program = program.to_owned();
         state::record(ctx, NAME, Undo::Run { program, args })?;
     }
-    for (program, args) in commands(ctx, net, list) {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = ctx.change(&program, &refs)?;
-        if !out.success() {
-            bail!("{program} failed: {}", out.reason());
-        }
+    let mut query = vec![net.query.0];
+    query.extend(net.query.1.iter().map(String::as_str));
+    let new = set_line(ctx.host.os, &net.id, list);
+    state::change_value(ctx, NAME, &query, net.undo.clone(), &mut |ctx| {
+        change(ctx, &new)
+    })?;
+    if linux {
+        change(ctx, &up)?;
     }
     Ok(())
 }
@@ -446,7 +497,8 @@ mod tests {
             &["-t"],
             Output::ok("Wired:eth0\nHome\\:5G:wlan0\n"),
         );
-        t.runner.answer("nmcli", &["-g"], Output::ok("\nno\n"));
+        t.runner
+            .answer("nmcli", &["-g"], Output::ok("auto\n\nno\n"));
         t.runner
             .answer("nmcli", &["connection", "modify"], Output::ok(""));
         t.runner
@@ -474,6 +526,93 @@ mod tests {
                 "yes"
             ]
         );
+    }
+
+    /// A connection with a static address and one server.
+    fn linux_static() -> TestCtx {
+        let t = linux();
+        let answer = Output::ok("manual\n192.168.1.1\nno\n");
+        t.runner.answer("nmcli", &["-g"], answer);
+        t
+    }
+
+    fn last_modify(t: &TestCtx) -> Vec<String> {
+        let calls = t.runner.calls();
+        let modify = |c: &&Vec<String>| c.get(2).is_some_and(|a| a == "modify");
+        calls.iter().rfind(modify).unwrap()[4..].to_vec()
+    }
+
+    #[test]
+    fn undo_puts_back_the_servers_of_a_static_connection() {
+        let mut t = linux_static();
+        assert_eq!(odd(&mut t, &["set", "quad9"]), Exit::Done);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(
+            last_modify(&t),
+            ["ipv4.dns", "192.168.1.1", "ipv4.ignore-auto-dns", "no"]
+        );
+    }
+
+    #[test]
+    fn undo_puts_back_a_server_beside_those_of_dhcp() {
+        let mut t = linux();
+        let answer = Output::ok("auto\n10.0.0.1,10.0.0.2\nno\n");
+        t.runner.answer("nmcli", &["-g"], answer);
+        odd(&mut t, &["show"]);
+        assert!(t.output().contains("DHCP"), "{}", t.output());
+        odd(&mut t, &["set", "quad9"]);
+        odd(&mut t, &["--undo"]);
+        assert_eq!(last_modify(&t)[1], "10.0.0.1,10.0.0.2");
+    }
+
+    #[test]
+    fn a_static_connection_has_no_dhcp() {
+        let mut t = linux_static();
+        assert_eq!(odd(&mut t, &["show"]), Exit::Done);
+        assert_eq!(t.output(), "Home:5G: 192.168.1.1\n");
+        assert_eq!(odd(&mut t, &["reset"]), Exit::Failed);
+        assert!(!t.output().contains("servers of DHCP"), "{}", t.output());
+        assert!(
+            !t.runner
+                .calls()
+                .iter()
+                .any(|c| c.contains(&"modify".into()))
+        );
+    }
+
+    #[test]
+    fn undo_keeps_servers_that_the_person_set_later() {
+        let mut t = macos("192.168.1.1\n");
+        odd(&mut t, &["set", "google"]);
+        t.runner
+            .answer("networksetup", &["-getdnsservers"], Output::ok("9.9.9.9\n"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        let sets = t.runner.calls();
+        assert_eq!(sets.iter().filter(|c| c[1] == "-setdnsservers").count(), 1);
+    }
+
+    #[test]
+    fn undo_reads_the_record_of_the_last_release() {
+        let mut t = linux();
+        for args in [
+            vec!["connection", "up", "Home:5G"],
+            vec![
+                "connection",
+                "modify",
+                "Home:5G",
+                "ipv4.dns",
+                "10.0.0.1",
+                "ipv4.ignore-auto-dns",
+                "yes",
+            ],
+        ] {
+            let (program, args) = cmd("nmcli", &args);
+            let program = program.into();
+            state::record(&mut t.ctx(), NAME, Undo::Run { program, args }).unwrap();
+        }
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(last_modify(&t)[1], "10.0.0.1");
+        assert_eq!(t.runner.calls().last().unwrap()[2], "up");
     }
 
     #[test]
