@@ -59,6 +59,10 @@ jobs:
       - run: cargo build -p alltheoddities --locked
       - name: run the commands that change nothing
         run: sh scripts/smoke.sh target/debug/odd
+      # The computer is temporary, so this makes real changes. It is the last
+      # step, because it sets the user Path of Windows.
+      - name: change PATH, a variable and the hosts file, and undo each one
+        run: sh scripts/roundtrip.sh target/debug/odd
 
   # The installers run against a fake release on a local web server.
   install-unix:
