@@ -199,8 +199,9 @@ fn run_undo(oddity: &dyn Oddity, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
         ctx.say(&format!("odd {name} has no recorded change to undo."));
         return Exit::Done;
     }
+    let undone = if ctx.dry_run { "Would undo" } else { "Undone" };
     for line in &report.undone {
-        ctx.say(&format!("Undone: {line}"));
+        ctx.say(&format!("{undone}: {line}"));
     }
     for line in &report.skipped {
         ctx.say(&format!("Skipped: {line}"));
@@ -462,6 +463,9 @@ mod tests {
         let again = "Run again with: sudo odd probe --undo";
         assert!(t.output().contains(again), "{}", t.output());
         assert_eq!(undo(&mut t, &["--dry-run"]), Exit::Done);
+        let out = t.output();
+        assert!(out.contains("Would undo: run rm x"), "{out}");
+        assert!(!out.contains("Undone"), "{out}");
         assert!(t.runner.calls().is_empty());
         t.is_admin = true;
         assert_eq!(undo(&mut t, &[]), Exit::Done);
