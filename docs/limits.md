@@ -74,6 +74,8 @@ What each oddity cannot do on each host, and what the tests do not cover.
 - On Windows, `odd` writes a DWORD in the form that `reg query` prints, such
   as `0x1`. This waits for a test on a real Windows computer.
 - macOS key repeat changes at the next login.
+- On Linux, a file that the host reads after `90-odd.conf`, such as
+  `99-sysctl.conf`, wins at the next start. `odd` sees only the value now.
 
 ## odd hostname
 
@@ -106,7 +108,14 @@ What each oddity cannot do on each host, and what the tests do not cover.
 
 - Both computers need Tailscale on the same tailnet. On Linux,
   `tailscale file get` needs `sudo`, or `tailscale set --operator=$USER`.
-- The unpacked files stay in the staging folder after a receive.
+- After a receive with no `--apply`, the unpacked files stay in the staging
+  folder, which only you can read. So do the files in `earlier` and
+  `not-copied`. Delete them when you do not need them.
+- On macOS and Windows, `odd` looks in the usual Downloads folder only. macOS
+  can ask to let the terminal read it.
+- The receive from Downloads waits for a test with a real Taildrop.
+- The record of undo holds the old text of a settings file. A token in a file
+  such as `.zshrc` is in the record too, which only you can read.
 
 ## odd remote
 
@@ -115,7 +124,9 @@ What each oddity cannot do on each host, and what the tests do not cover.
 
 ## odd font
 
-- An app that is open sees a new font after a restart of the app.
+- An app that is open sees a new font after a restart of the app. On Windows,
+  some apps see it after the next login.
+- Two different fonts with one file name: the one that is there stays.
 
 ## odd devcert
 
@@ -129,6 +140,10 @@ What each oddity cannot do on each host, and what the tests do not cover.
 
 - The catalog is short. Add other apps with `[custom.<name>]`.
 - Linux needs `sudo`, and knows the Debian, Fedora and Arch families.
+- Debian stable has `firefox-esr` and no `firefox`. Add
+  `[custom.firefox]` with `apt = "firefox-esr"` there.
+- On Arch, run `pacman -Syu` first on a new computer. `odd` does not update
+  the system for you.
 
 ## odd dualboot-clock
 
@@ -139,6 +154,15 @@ What each oddity cannot do on each host, and what the tests do not cover.
 - On Linux, systemd wants the full path of the program, such as
   `/usr/local/bin/sync`. A shell turns `~/bin/sync` into a full path before
   `odd` sees it.
+- On Windows, only the record tells which entry is from `odd`. With no record,
+  `odd` keeps the entry.
+
+## odd cache-purge
+
+- The size of the pnpm store counts files that a project also has, so the disk
+  can gain less.
+- `odd` does not read `GOCACHE`, or a cache folder in the settings file of a
+  tool.
 
 ## odd break
 
