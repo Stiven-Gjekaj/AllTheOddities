@@ -70,6 +70,11 @@ fn fonts_in(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
+        // A zip from macOS has a `._` file for each file. It is not a font.
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("._") || name == "__MACOSX" {
+            continue;
+        }
         if p.is_dir() {
             fonts_in(&p, out);
         } else if is_font(&p) {
@@ -281,10 +286,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("A.ttf"), "a").unwrap();
         std::fs::write(dir.join("notes.txt"), "n").unwrap();
+        std::fs::write(dir.join("._A.ttf"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("__MACOSX")).unwrap();
+        std::fs::write(dir.join("__MACOSX/B.ttf"), "x").unwrap();
         let arg = t.dir.path().join("fonts").to_string_lossy().into_owned();
         assert_eq!(odd(&mut t, &[&arg]), Exit::Done);
         assert!(t.home().join("Library/Fonts/A.ttf").exists());
-        assert!(!t.home().join("Library/Fonts/notes.txt").exists());
+        let all = std::fs::read_dir(t.home().join("Library/Fonts")).unwrap();
+        assert_eq!(all.count(), 1);
     }
 
     #[test]
