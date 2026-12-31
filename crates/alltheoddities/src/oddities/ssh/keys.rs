@@ -40,7 +40,7 @@ pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
         .get(&url)
         .with_context(|| format!("could not read the keys of {user}"))?;
     let path = authorized_keys_path(ctx);
-    let before = std::fs::read_to_string(&path).ok();
+    let before = state::read_text(&path)?;
     let mut text = before.clone().unwrap_or_default();
     let has = |text: &str, key: &str| text.lines().any(|l| l.trim() == key);
     let mut added = 0;

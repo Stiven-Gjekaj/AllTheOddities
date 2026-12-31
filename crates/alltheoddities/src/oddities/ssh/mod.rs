@@ -235,6 +235,42 @@ mod tests {
         t
     }
 
+    fn put(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// As `linux_server_on`, with a config that includes the drop-in
+    /// directory, and an `sshd` that finds no fault in it.
+    fn ssh_host() -> TestCtx {
+        let t = linux_server_on();
+        let sshd = crate::oddities::ssh::keys_only::SSHD_UNIX;
+        t.runner.answer(sshd, &["-t"], Output::ok(""));
+        t.runner
+            .answer(sshd, &["-T"], Output::ok("passwordauthentication no\n"));
+        put(
+            &t.sys("/etc/ssh/sshd_config"),
+            b"Include /etc/ssh/sshd_config.d/*.conf\n",
+        );
+        t
+    }
+
+    fn passwords_off(t: &TestCtx) -> bool {
+        t.sys("/etc/ssh/sshd_config.d/00-odd.conf").exists()
+    }
+
+    #[test]
+    fn keys_that_are_not_utf8_stay() {
+        let mut t = ssh_host();
+        let path = t.home().join(".ssh/authorized_keys");
+        let old = b"ssh-ed25519 AAAA9 Andr\xe9\n";
+        put(&path, old);
+        odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert!(!passwords_off(&t));
+        assert!(t.output().contains("not UTF-8"), "{}", t.output());
+    }
+
     #[test]
     fn in_asks_for_the_github_user() {
         let mut t = linux_server_on();
