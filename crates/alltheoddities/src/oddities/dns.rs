@@ -420,6 +420,11 @@ fn use_servers(ctx: &mut Ctx<'_>, conn: &str) -> Result<()> {
     if change(ctx, &cmd("nmcli", &["device", "reapply", device])).is_ok() {
         return Ok(());
     }
+    if crate::session::ssh(ctx).is_some() {
+        ctx.say(&format!(
+            "Warning: odd starts {conn} again now. This can cut your SSH session."
+        ));
+    }
     change(ctx, &cmd("nmcli", &["connection", "up", conn]))
 }
 
@@ -648,6 +653,15 @@ mod tests {
         );
         assert_eq!(odd(&mut t, &["set", "quad9"]), Exit::Done);
         assert_eq!(ran(&t, &["connection", "up", "Home:5G"]), 1);
+        assert!(!t.output().contains("Warning"), "{}", t.output());
+        let line = "10.0.0.5 50000 10.0.0.2 22";
+        t.env.insert("SSH_CONNECTION".into(), line.into());
+        odd(&mut t, &["set", "google"]);
+        assert!(
+            t.output().contains("cut your SSH session"),
+            "{}",
+            t.output()
+        );
     }
 
     #[test]
