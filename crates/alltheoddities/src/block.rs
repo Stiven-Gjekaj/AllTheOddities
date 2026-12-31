@@ -122,9 +122,13 @@ pub fn remove(text: &str, name: &str, comment: &str) -> String {
     let Some((start, end)) = l.find(name, comment) else {
         return text.to_owned();
     };
-    let at_end = end + 1 == l.0.len();
     l.0.drain(start..=end);
-    if at_end && start > 0 {
+    if start > 0 && start < l.0.len() {
+        // Another block is below, with the blank line that set it apart.
+        if is_blank(&l.0[start - 1]) && is_blank(&l.0[start]) {
+            l.0.remove(start);
+        }
+    } else if start > 0 {
         let last = &mut l.0[start - 1];
         if is_blank(last) {
             l.0.pop();
@@ -267,6 +271,14 @@ mod tests {
         let text = upsert("a\n", "x", "one", "#");
         let new = upsert(text.trim_end(), "x", "two", "#");
         assert_eq!(new, text.trim_end().replace("one", "two"));
+    }
+
+    #[test]
+    fn two_blocks_removed_in_each_order_give_back_the_text() {
+        for (first, second) in [("one", "two"), ("two", "one")] {
+            let both = upsert(&upsert("a\n", "one", "1", "#"), "two", "2", "#");
+            assert_eq!(remove(&remove(&both, first, "#"), second, "#"), "a\n");
+        }
     }
 }
 
