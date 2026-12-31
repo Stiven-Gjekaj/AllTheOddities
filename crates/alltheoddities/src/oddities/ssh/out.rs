@@ -226,6 +226,24 @@ fn agent(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The ssh that uses the agent of Windows: the one of Windows, or one that
+/// is not in the directory of Git, such as Win32-OpenSSH.
+fn windows_ssh(ctx: &Ctx<'_>) -> Option<String> {
+    const SSH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
+    if ctx.sys_path(SSH).exists() {
+        return Some(SSH.to_owned());
+    }
+    let found = ctx.query("where", &["ssh"]).ok()?;
+    let of_git = |path: &str| {
+        let path = path.to_lowercase();
+        path.contains(r"\git\") || path.contains(r"\usr\bin\")
+    };
+    let mut lines = found.stdout.lines().map(str::trim);
+    lines
+        .find(|l| !l.is_empty() && !of_git(l))
+        .map(str::to_owned)
+}
+
 /// Git for Windows has its own ssh, which does not use the agent of Windows.
 /// So Git asks for the passphrase each time. The ssh of Windows fixes it.
 fn git_ssh(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -240,13 +258,15 @@ fn git_ssh(ctx: &mut Ctx<'_>) -> Result<()> {
         ));
         return Ok(());
     }
-    let ssh = ctx
-        .query("where", &["ssh"])
-        .ok()
-        .and_then(|o| o.stdout.lines().next().map(str::trim).map(str::to_owned))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned())
-        .replace('\\', "/");
+    let Some(ssh) = windows_ssh(ctx) else {
+        ctx.say("Windows has no ssh of its own, so Git keeps the one that it uses.");
+        return Ok(());
+    };
+    // Git gives the value to a shell, which splits it at a space.
+    let mut ssh = ssh.replace('\\', "/");
+    if ssh.contains(' ') {
+        ssh = format!("\"{ssh}\"");
+    }
     let undo = ["config", "--global", "--unset", "core.sshCommand"];
     state::change_value(
         ctx,
@@ -570,6 +590,44 @@ mod tests {
         assert_eq!(odd(&mut t, &[]), Exit::Done);
         assert!(t.output().contains("administrator"), "{}", t.output());
         assert!(!t.runner.calls().iter().any(|c| c[0] == "ssh-add"));
+    }
+
+    /// The value that odd gives to `core.sshCommand`, with these lines of
+    /// `where ssh`.
+    fn ssh_of_git(lines: &str, windows_has_it: bool) -> (Option<String>, String) {
+        let mut t = host(Os::Windows);
+        t.runner.with_path(&["git"]);
+        t.runner.answer("where", &[], Output::ok(lines));
+        let get = ["config", "--global", "core.sshCommand"];
+        for value in [
+            "C:/Program Files/Git/usr/bin/ssh.exe",
+            "\"C:/Program Files/OpenSSH/ssh.exe\"",
+        ] {
+            t.runner
+                .answer("git", &[&get[..], &[value]].concat(), Output::ok(""));
+        }
+        if windows_has_it {
+            let path = t.sys(r"C:\Windows\System32\OpenSSH\ssh.exe");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        super::git_ssh(&mut t.ctx()).unwrap();
+        let calls = t.runner.calls();
+        let set = calls.into_iter().find(|c| c.len() == 5 && c[0] == "git");
+        (set.map(|c| c[4].clone()), t.output())
+    }
+
+    #[test]
+    fn git_gets_the_ssh_of_windows_and_not_its_own() {
+        let git = "C:\\Program Files\\Git\\usr\\bin\\ssh.exe\r\n";
+        let winget = "C:\\Program Files\\OpenSSH\\ssh.exe\r\n";
+        let (set, _) = ssh_of_git(git, true);
+        assert_eq!(set.as_deref(), Some(WINDOWS_SSH));
+        let (set, _) = ssh_of_git(&format!("{git}{winget}"), false);
+        assert_eq!(set.unwrap(), "\"C:/Program Files/OpenSSH/ssh.exe\"");
+        let (set, out) = ssh_of_git(git, false);
+        assert_eq!(set, None);
+        assert!(out.contains("no ssh of its own"), "{out}");
     }
 
     #[test]
