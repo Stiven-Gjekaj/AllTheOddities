@@ -21,6 +21,9 @@ pub mod testing;
 pub mod version;
 pub mod winreg;
 
+use std::collections::HashMap;
+use std::ffi::OsString;
+
 /// Run the command that the person typed, and give the exit code.
 pub fn run() -> i32 {
     // odd update on Windows leaves the old binary beside the new one.
@@ -29,9 +32,9 @@ pub fn run() -> i32 {
     {
         let _ = std::fs::remove_file(exe.with_file_name("odd.old.exe"));
     }
-    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv: Vec<OsString> = std::env::args_os().collect();
     let flag = |f: &str| argv.iter().any(|a| a == f);
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env = unicode(std::env::vars_os());
     let home = env
         .get("HOME")
         .or_else(|| env.get("USERPROFILE"))
@@ -72,11 +75,16 @@ pub fn run() -> i32 {
     oddity::dispatch(argv, &mut ctx, oddity::ODDITIES) as i32
 }
 
+/// The variables that are Unicode text. `odd` needs no other one, and
+/// `std::env::vars` stops the program at the first of them.
+fn unicode(vars: impl IntoIterator<Item = (OsString, OsString)>) -> HashMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
 /// Under sudo, the home directory of the person who ran sudo, not of root.
-fn sudo_home(
-    env: &std::collections::HashMap<String, String>,
-    os: host::Os,
-) -> Option<std::path::PathBuf> {
+fn sudo_home(env: &HashMap<String, String>, os: host::Os) -> Option<std::path::PathBuf> {
     let user = env.get("SUDO_USER")?;
     if os == host::Os::MacOs {
         return Some(std::path::PathBuf::from("/Users").join(user));
@@ -91,4 +99,23 @@ fn sudo_home(
         .nth(5)
         .filter(|h| !h.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        let own = |(k, v): &(&str, &str)| ((*k).to_owned(), (*v).to_owned());
+        pairs.iter().map(own).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_unicode_is_left_out() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xe9]);
+        let vars = [("A".into(), bad), ("B".into(), "b".into())];
+        assert_eq!(unicode(vars), env(&[("B", "b")]));
+    }
 }
