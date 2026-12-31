@@ -126,8 +126,6 @@ fn start(ctx: &mut Ctx<'_>) -> Result<()> {
         places,
     };
     ctx.write_file(&path, &serde_json::to_string_pretty(&snapshot)?)?;
-    // The record comes after the file. Under sudo, the record gives both
-    // files to the person who ran sudo.
     let step = Undo::Call {
         action: DELETE.into(),
         arg: path.to_string_lossy().into_owned(),
@@ -358,9 +356,11 @@ mod tests {
         t.env.insert("SUDO_USER".into(), "you".into());
         t.runner.answer("chown", &[], Output::ok(""));
         odd(&mut t, &["start"]);
-        let call = t.runner.calls().pop().unwrap();
-        assert_eq!(call[..3], ["chown", "-R", "you"]);
-        assert!(snapshot_path(&t.ctx()).starts_with(&call[3]));
+        let calls = t.runner.calls();
+        assert_eq!(calls[0][..3], ["chown", "-R", "you"]);
+        // The first new folder, so no folder above the snapshot stays with root.
+        assert_eq!(calls[0][3], t.home().join(".local").to_string_lossy());
+        assert!(snapshot_path(&t.ctx()).starts_with(&calls[0][3]));
     }
 
     #[test]

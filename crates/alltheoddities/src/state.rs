@@ -147,7 +147,9 @@ fn has_block(steps: &[Undo], file: &Path, block: &str) -> bool {
 
 /// Writes the record beside the old one, and then gives it the name. So a run
 /// that stops halfway leaves the old record, and never a cut one.
-fn save(path: &Path, file: &File) -> Result<()> {
+/// Under sudo, the record belongs to the person who ran sudo. Else a later run
+/// without sudo could not write it.
+fn save(ctx: &mut Ctx<'_>, path: &Path, file: &File) -> Result<()> {
     if file.steps.is_empty() {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
@@ -155,7 +157,7 @@ fn save(path: &Path, file: &File) -> Result<()> {
         };
     }
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        ctx.make_dir(dir)?;
     }
     let new = path.with_extension("json.new");
     let done = std::fs::write(&new, serde_json::to_string_pretty(file)?)
@@ -163,7 +165,9 @@ fn save(path: &Path, file: &File) -> Result<()> {
     if done.is_err() {
         let _ = std::fs::remove_file(&new);
     }
-    done.with_context(|| format!("could not write {}", path.display()))
+    done.with_context(|| format!("could not write {}", path.display()))?;
+    ctx.give_to_person(path);
+    Ok(())
 }
 
 /// Records a step before the change that it reverts. A step that is there
@@ -213,34 +217,10 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
             || text.as_ref().map(|t| sha256_hex(t.as_bytes())).as_ref() == Some(after_sha256))
     {
         *after_sha256 = new_sum.clone();
-        return save_as_person(ctx, &path, &file);
+        return save(ctx, &path, &file);
     }
     file.steps.push(step);
-    save_as_person(ctx, &path, &file)
-}
-
-/// Saves the record. Under sudo, gives the record, and each directory that
-/// the save made, to the person who ran sudo. Else a later run without sudo
-/// could not write its record.
-fn save_as_person(ctx: &mut Ctx<'_>, path: &Path, file: &File) -> Result<()> {
-    let dir = path.parent().unwrap_or(path).to_path_buf();
-    let mut top = dir.clone();
-    let mut cur = dir.as_path();
-    while !cur.exists() && cur != ctx.home {
-        top = cur.to_path_buf();
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => break,
-        }
-    }
-    save(path, file)?;
-    let user = ctx.env.get("SUDO_USER").cloned();
-    if let Some(user) = user
-        && ctx.host.os != crate::host::Os::Windows
-    {
-        ctx.change("chown", &["-R", &user, &top.to_string_lossy()])?;
-    }
-    Ok(())
+    save(ctx, &path, &file)
 }
 
 /// Puts `body` in the managed block `name` of a file, and records how to
@@ -295,7 +275,7 @@ pub fn undo(
     }
     if !ctx.dry_run {
         kept.reverse();
-        save(&path, &File { steps: kept })?;
+        save(ctx, &path, &File { steps: kept })?;
     }
     Ok(report)
 }
@@ -836,5 +816,20 @@ mod tests {
         assert_eq!(text, old);
         let names = std::fs::read_dir(t.state_dir()).unwrap().count();
         assert_eq!(names, 1, "no second file stays");
+    }
+
+    #[test]
+    fn under_sudo_the_kept_steps_belong_to_the_person() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        t.runner.answer("a", &[], Output::fail(1, "no"));
+        record(&mut t.ctx(), "x", run("a", "1")).unwrap();
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        let path = t.state_dir().join("x.json").to_string_lossy().into_owned();
+        assert_eq!(
+            t.runner.calls().pop().unwrap(),
+            ["chown", "-R", "you", &path]
+        );
     }
 }

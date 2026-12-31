@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::ask::Ask;
-use crate::host::Host;
+use crate::host::{Host, Os};
 use crate::net::Http;
 use crate::run::{Output, Runner};
 
@@ -39,6 +39,15 @@ pub(crate) fn under(root: &Path, path: &str) -> PathBuf {
     let mut full = root.to_path_buf();
     full.extend(parts.filter(|p| !p.is_empty()));
     full
+}
+
+/// Makes the directory of a file.
+fn make_parent(path: &Path) -> Result<()> {
+    match path.parent() {
+        Some(dir) => std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not make {}", dir.display())),
+        None => Ok(()),
+    }
 }
 
 /// Puts `new` in a file. It writes into the file that is there, and does not
@@ -115,6 +124,42 @@ impl Ctx<'_> {
         self.runner.interactive(program, args)
     }
 
+    /// Runs `write`, which makes `path`. Under sudo it then gives each new
+    /// part of the path to the person: a file of root in the home directory
+    /// is one that the person cannot change.
+    fn make<T>(&mut self, path: &Path, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        let new = path
+            .ancestors()
+            .take_while(|p| *p != self.home && p.symlink_metadata().is_err())
+            .last()
+            .map(Path::to_path_buf);
+        let done = write();
+        if let Some(new) = new.filter(|p| p.exists()) {
+            self.give_to_person(&new);
+        }
+        done
+    }
+
+    /// Under sudo, gives a path in the home directory, and all in it, to the
+    /// person who ran sudo. The functions of `Ctx` do it for each file that
+    /// they make. Call it for a file that a command of the host made. Without
+    /// sudo it does nothing.
+    pub fn give_to_person(&mut self, path: &Path) {
+        let Some(user) = self.env.get("SUDO_USER").cloned() else {
+            return;
+        };
+        if self.host.os == Os::Windows || !self.is_admin || !path.starts_with(&self.home) {
+            return;
+        }
+        let path = path.to_string_lossy().into_owned();
+        let why = match self.change("chown", &["-R", &user, &path]) {
+            Ok(out) if out.success() => return,
+            Ok(out) => out.reason(),
+            Err(e) => format!("{e:#}"),
+        };
+        self.say(&format!("odd could not give {path} to {user}: {why}"));
+    }
+
     /// Makes a directory and its parents. In dry-run it prints the path.
     pub fn make_dir(&mut self, path: &Path) -> Result<()> {
         if path.is_dir() {
@@ -124,7 +169,10 @@ impl Ctx<'_> {
             self.say(&format!("would make: {}", path.display()));
             return Ok(());
         }
-        std::fs::create_dir_all(path).with_context(|| format!("could not make {}", path.display()))
+        self.make(path, || {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("could not make {}", path.display()))
+        })
     }
 
     /// Writes a whole file, and makes its directories. When the write fails,
@@ -134,11 +182,11 @@ impl Ctx<'_> {
             self.say(&format!("would write: {}", path.display()));
             return Ok(());
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not make {}", dir.display()))?;
-        }
-        put(path, text.as_bytes()).with_context(|| format!("could not write {}", path.display()))
+        self.make(path, || {
+            make_parent(path)?;
+            put(path, text.as_bytes())
+                .with_context(|| format!("could not write {}", path.display()))
+        })
     }
 
     /// Writes a new file. A file or a link that exists stays, and gives an
@@ -148,12 +196,14 @@ impl Ctx<'_> {
             self.say(&format!("would write: {}", path.display()));
             return Ok(());
         }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(bytes))
-            .with_context(|| format!("could not write {}", path.display()))
+        self.make(path, || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(bytes))
+                .with_context(|| format!("could not write {}", path.display()))
+        })
     }
 
     /// Copies the bytes of a file, and makes the folders of `to`. In dry-run
@@ -167,12 +217,12 @@ impl Ctx<'_> {
             ));
             return Ok(());
         }
-        if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not make {}", dir.display()))?;
-        }
-        std::fs::copy(from, to).with_context(|| format!("could not copy to {}", to.display()))?;
-        Ok(())
+        self.make(to, || {
+            make_parent(to)?;
+            std::fs::copy(from, to)
+                .with_context(|| format!("could not copy to {}", to.display()))?;
+            Ok(())
+        })
     }
 
     /// Deletes a folder and each thing in it. A link goes as a link: its
@@ -397,5 +447,62 @@ mod tests {
         assert!(link.symlink_metadata().unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "b");
         assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    /// The paths that went to `you` in a run under sudo.
+    fn given(t: &TestCtx) -> Vec<String> {
+        let calls = t.runner.calls();
+        calls
+            .iter()
+            .inspect(|c| assert_eq!(c[..3], ["chown", "-R", "you"]))
+            .map(|c| c[3].clone())
+            .collect()
+    }
+
+    fn sudo() -> TestCtx {
+        let mut t = TestCtx::new(Os::Linux);
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], crate::run::Output::ok(""));
+        std::fs::create_dir_all(t.home()).unwrap();
+        t
+    }
+
+    #[test]
+    fn under_sudo_each_new_part_in_the_home_belongs_to_the_person() {
+        let mut t = sudo();
+        let home = t.home();
+        t.ctx().write_file(&home.join(".profile"), "a").unwrap();
+        t.ctx().write_file(&home.join("a/b/c"), "a").unwrap();
+        t.ctx().make_dir(&home.join("a/d/e")).unwrap();
+        t.ctx().create_file(&home.join("a/f"), b"a").unwrap();
+        t.ctx()
+            .copy_file(&home.join("a/f"), &home.join("g/h"))
+            .unwrap();
+        let want: Vec<String> = [".profile", "a", "a/d", "a/f", "g"]
+            .iter()
+            .map(|p| home.join(p).to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(given(&t), want);
+    }
+
+    #[test]
+    fn under_sudo_an_old_file_and_a_file_of_the_system_keep_the_owner() {
+        let mut t = sudo();
+        let old = t.home().join("old");
+        std::fs::write(&old, "a").unwrap();
+        t.ctx().write_file(&old, "b").unwrap();
+        let sys = t.sys("/etc/x/y");
+        t.ctx().write_file(&sys, "b").unwrap();
+        assert!(given(&t).is_empty());
+    }
+
+    #[test]
+    fn a_failed_change_of_the_owner_is_a_warning() {
+        let mut t = sudo();
+        let bad = crate::run::Output::fail(1, "invalid user");
+        t.runner.answer("chown", &["-R"], bad);
+        let path = t.home().join("f");
+        t.ctx().write_file(&path, "a").unwrap();
+        assert!(t.output().contains("invalid user"), "{}", t.output());
     }
 }
