@@ -123,7 +123,7 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
             .filter(|s| name_of(s) != Some(name))
             .collect();
         lines.push(line.clone());
-        state::upsert_block(ctx, NAME, &file, NAME, &lines.join("\n"), &|_: &str| false)?;
+        state::upsert_block(ctx, NAME, &file, NAME, &lines.join("\n"))?;
     }
     ctx.done(&format!("{name} is set for each new shell."));
     Ok(())

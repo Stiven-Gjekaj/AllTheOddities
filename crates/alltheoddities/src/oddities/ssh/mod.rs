@@ -357,10 +357,7 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
         let config = t.home().join(".ssh/config");
-        crate::state::upsert_block(&mut t.ctx(), "ssh", &config, "github", "x", &|_: &str| {
-            false
-        })
-        .unwrap();
+        crate::state::upsert_block(&mut t.ctx(), "ssh", &config, "github", "x").unwrap();
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!t.output().contains("Warning"), "{}", t.output());
     }

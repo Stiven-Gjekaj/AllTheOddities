@@ -163,7 +163,7 @@ fn save(ctx: &mut Ctx<'_>, file: &std::path::Path, lines: &[(String, Vec<String>
         .iter()
         .map(|(ip, ns)| format!("{ip} {}", ns.join(" ")))
         .collect();
-    crate::state::upsert_block(ctx, NAME, file, NAME, &body.join("\n"), &|_: &str| false)?;
+    crate::state::upsert_block(ctx, NAME, file, NAME, &body.join("\n"))?;
     Ok(())
 }
 

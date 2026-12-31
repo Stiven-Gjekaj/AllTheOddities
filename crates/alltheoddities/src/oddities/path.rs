@@ -239,7 +239,7 @@ fn add_to_profile(file: &std::path::Path, dir: &str, ctx: &mut Ctx<'_>) -> Resul
         Some(_) => return Ok(()),
         None => lines.push(line),
     }
-    state::upsert_block(ctx, NAME, file, NAME, &lines.join("\n"), &|_: &str| false)?;
+    state::upsert_block(ctx, NAME, file, NAME, &lines.join("\n"))?;
     Ok(())
 }
 

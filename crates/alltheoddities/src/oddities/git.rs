@@ -260,7 +260,7 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
         profile: slashes(&profile),
     });
     let body: Vec<String> = entries.iter().map(Include::lines).collect();
-    state::upsert_block(ctx, NAME, &config, NAME, &body.join("\n"), &|_: &str| false)?;
+    state::upsert_block(ctx, NAME, &config, NAME, &body.join("\n"))?;
     ctx.done(&format!(
         "Each repository under {folder} commits as {name} <{email}>."
     ));

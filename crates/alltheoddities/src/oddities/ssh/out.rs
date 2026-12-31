@@ -70,14 +70,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     if os == Os::MacOs {
         body.push("    UseKeychain yes".to_owned());
     }
-    if state::upsert_block(
-        ctx,
-        NAME,
-        &config,
-        "github",
-        &body.join("\n"),
-        &|_: &str| false,
-    )? {
+    if state::upsert_block(ctx, NAME, &config, "github", &body.join("\n"))? {
         ctx.say(&format!("The GitHub block is in {}.", config.display()));
     }
     if os != Os::Windows {

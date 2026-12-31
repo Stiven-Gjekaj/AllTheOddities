@@ -50,7 +50,7 @@ pub fn edit_blocks(ctx: &mut Ctx<'_>, oddity: &str, edit: &dyn Fn(&str) -> Strin
         }
         changed = true;
         if !new.is_empty() {
-            state::upsert_block(ctx, oddity, &file, oddity, &new, &|_: &str| false)?;
+            state::upsert_block(ctx, oddity, &file, oddity, &new)?;
             continue;
         }
         let pick = |s: &Undo| matches!(s, Undo::RemoveBlock { path, .. } if *path == file);
@@ -119,7 +119,7 @@ mod tests {
         std::fs::write(&mine, "mine\n").unwrap();
         // The shell is not zsh now, so only the record has the second file.
         for file in [&new, &mine] {
-            state::upsert_block(&mut t.ctx(), "x", file, "x", "a\nb", &|_: &str| false).unwrap();
+            state::upsert_block(&mut t.ctx(), "x", file, "x", "a\nb").unwrap();
         }
         let mut edit = |to: &str| edit_blocks(&mut t.ctx(), "x", &|_: &str| to.into()).unwrap();
         assert!(edit("b"));

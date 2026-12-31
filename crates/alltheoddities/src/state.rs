@@ -459,11 +459,10 @@ pub fn upsert_block(
     path: &Path,
     name: &str,
     body: &str,
-    before: &dyn Fn(&str) -> bool,
 ) -> Result<bool> {
     let old = read_text(path)?;
     let text = old.as_deref().unwrap_or_default();
-    let new = crate::block::upsert_before(text, name, body, "#", before);
+    let new = crate::block::upsert(text, name, body, "#");
     if new == text {
         return Ok(false);
     }
@@ -922,7 +921,7 @@ mod tests {
     }
 
     fn put_block(t: &mut TestCtx, path: &Path, body: &str) -> Result<bool> {
-        upsert_block(&mut t.ctx(), "x", path, "x", body, &|_: &str| false)
+        upsert_block(&mut t.ctx(), "x", path, "x", body)
     }
 
     /// A file of the person, in the temporary home folder.
