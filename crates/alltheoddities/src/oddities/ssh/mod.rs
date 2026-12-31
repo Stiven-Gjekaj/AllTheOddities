@@ -272,6 +272,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_no_key_keeps_passwords_on() {
+        for text in [
+            "  # old key, removed\n",
+            "this is not a key\n",
+            "ssh-ed25519\n",
+            "ssh-ed25519 # the key is gone\n",
+            "command=\"backup now\" ssh-ed25519 AAAA1\n",
+        ] {
+            let mut t = ssh_host();
+            put(&t.home().join(".ssh/authorized_keys"), text.as_bytes());
+            t.ask.push("");
+            odd(&mut t, &["--in"]);
+            assert!(!passwords_off(&t), "{text:?}: {}", t.output());
+        }
+    }
+
+    #[test]
     fn in_asks_for_the_github_user() {
         let mut t = linux_server_on();
         t.ask.push("you");

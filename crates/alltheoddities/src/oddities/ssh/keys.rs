@@ -20,14 +20,66 @@ pub fn authorized_keys_path(ctx: &Ctx<'_>) -> PathBuf {
     }
 }
 
-/// The number of keys in the file of the keys that may log in.
-pub fn count(ctx: &Ctx<'_>) -> usize {
-    std::fs::read_to_string(authorized_keys_path(ctx))
-        .map(|t| {
-            t.lines()
-                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-                .count()
+/// The types of key that an SSH server of today takes.
+const TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// True when a text is a public key: its type, its data in base64, and
+/// perhaps a comment.
+fn is_key(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next().is_some_and(|word| TYPES.contains(&word))
+        && words.next().is_some_and(|data| {
+            // Each key starts with the length of its type, so with zeros.
+            data.starts_with("AAAA")
+                && data
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
         })
+}
+
+/// True when a line of the file lets a person log in. Options can stand before
+/// the key. A key that runs one command only, that signs other keys, or that
+/// ends at a time does not count: it does not replace a password.
+fn lets_log_in(line: &str) -> bool {
+    let line = line.trim();
+    if is_key(line) {
+        return true;
+    }
+    if line.starts_with('#') {
+        return false;
+    }
+    // The options end at the first space that is not in quotes.
+    let (mut quoted, mut escaped) = (false, false);
+    let end = line.find(|c: char| {
+        let in_text = escaped;
+        escaped = c == '\\' && !in_text;
+        quoted ^= c == '"' && !in_text;
+        c.is_whitespace() && !quoted
+    });
+    let Some((options, key)) = end.map(|at| line.split_at(at)) else {
+        return false;
+    };
+    let options = options.to_lowercase();
+    let limits = ["command=", "cert-authority", "expiry-time="];
+    is_key(key) && !limits.iter().any(|limit| options.contains(limit))
+}
+
+fn count_keys(text: &str) -> usize {
+    text.lines().filter(|line| lets_log_in(line)).count()
+}
+
+/// The number of keys that let a person log in, in the file of the keys.
+pub fn count(ctx: &Ctx<'_>) -> usize {
+    std::fs::read(authorized_keys_path(ctx))
+        .map(|bytes| count_keys(&String::from_utf8_lossy(&bytes)))
         .unwrap_or(0)
 }
 
@@ -44,7 +96,11 @@ pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
     let mut text = before.clone().unwrap_or_default();
     let has = |text: &str, key: &str| text.lines().any(|l| l.trim() == key);
     let mut added = 0;
-    for key in keys.lines().map(str::trim).filter(|k| !k.is_empty()) {
+    let new: Vec<&str> = keys.lines().map(str::trim).filter(|k| is_key(k)).collect();
+    if new.is_empty() && !keys.trim().is_empty() {
+        bail!("{url} did not give a public key");
+    }
+    for key in new {
         if !has(&text, key) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -54,10 +110,7 @@ pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
             added += 1;
         }
     }
-    let count = text
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .count();
+    let count = count_keys(&text);
     if added == 0 {
         if count == 0 {
             ctx.say(&format!("GitHub has no public key for {user}."));
@@ -143,6 +196,42 @@ mod tests {
         add_from_github(&mut t.ctx(), "you").unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(text, "ssh-ed25519 AAAA1\nssh-ed25519 AAAA2\n");
+    }
+
+    #[test]
+    fn a_line_counts_only_when_it_lets_a_person_log_in() {
+        for line in [
+            "ssh-ed25519 AAAAC3+/= you@box",
+            "  ssh-rsa AAAAB3",
+            "sk-ssh-ed25519@openssh.com AAAAG",
+            "no-agent-forwarding,from=\"10.0.0.1, a b\" ssh-ed25519 AAAAC3 x",
+            "environment=\"A=\\\"b c\\\"\" ssh-ed25519 AAAAC3",
+        ] {
+            assert!(lets_log_in(line), "{line}");
+        }
+        for line in [
+            "",
+            "# ssh-ed25519 AAAAC3",
+            "  # ssh-ed25519 AAAAC3",
+            "ssh-ed25519",
+            "ssh-ed25519 you@box",
+            "ssh-dss AAAAB3",
+            "command=\"ls -l\" ssh-ed25519 AAAAC3",
+            "cert-authority ssh-ed25519 AAAAC3",
+            "restrict,EXPIRY-TIME=\"20200101\" ssh-ed25519 AAAAC3",
+            "from=\"a ssh-ed25519 AAAAC3",
+        ] {
+            assert!(!lets_log_in(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_not_a_list_of_keys_adds_nothing() {
+        let mut t = host(Os::Linux);
+        t.http
+            .page("https://github.com/you.keys", "<html>Sorry</html>\n");
+        assert!(add_from_github(&mut t.ctx(), "you").is_err());
+        assert!(!t.home().join(".ssh/authorized_keys").exists());
     }
 
     #[test]
