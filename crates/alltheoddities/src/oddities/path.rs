@@ -122,6 +122,12 @@ fn add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
     if !is_full_path(dir, os) {
         bail!("give the full path of the directory, not {dir}");
     }
+    if let Some(c) = dir
+        .chars()
+        .find(|c| *c == separator(os) || c.is_control() || (os == Os::Windows && *c == '"'))
+    {
+        bail!("PATH cannot hold a directory with {c:?} in its name");
+    }
     if entries(ctx).iter().any(|e| same_entry(e, dir, os)) {
         ctx.say(&format!("{dir} is already on PATH. odd changes nothing."));
         return Ok(());
@@ -140,21 +146,51 @@ fn add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The line of a profile that puts `dir` on PATH. A `\` goes before each
+/// character that the shell reads in double quotes, so the name is only text.
+fn export_line(dir: &str) -> String {
+    let mut name = String::new();
+    for c in dir.chars() {
+        if SPECIAL.contains(c) {
+            name.push('\\');
+        }
+        name.push(c);
+    }
+    format!(r#"export PATH="{name}:$PATH""#)
+}
+
+const SPECIAL: &str = "\\\"$`";
+
+/// The directory of an [`export_line`]. Version 2026.12.1 and older wrote the
+/// line with no `\`, and it gives the directory of such a line too.
+fn line_dir(line: &str) -> Option<String> {
+    let name = line
+        .strip_prefix(r#"export PATH=""#)?
+        .strip_suffix(r#":$PATH""#)?;
+    let mut dir = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.next_if(|n| c == '\\' && SPECIAL.contains(*n));
+        dir.push(next.unwrap_or(c));
+    }
+    Some(dir)
+}
+
 fn add_to_profile(file: &std::path::Path, dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let mut lines: Vec<String> = crate::block::body(&text, NAME, "#")
         .map(|b| b.lines().map(str::to_owned).collect())
         .unwrap_or_default();
-    let line = format!(r#"export PATH="{dir}:$PATH""#);
-    let has = |l: &String| {
-        l.strip_prefix(r#"export PATH=""#)
-            .and_then(|rest| rest.strip_suffix(r#":$PATH""#))
-            .is_some_and(|d| same_entry(d, dir, Os::Linux))
-    };
-    if lines.iter().any(has) {
-        return Ok(());
+    let line = export_line(dir);
+    let same = |l: &String| line_dir(l).is_some_and(|d| same_entry(&d, dir, Os::Linux));
+    match lines.iter().position(same) {
+        // An older odd wrote this directory with no `\`.
+        Some(at) if line_dir(&lines[at]).is_some_and(|d| export_line(&d) != lines[at]) => {
+            lines[at] = line;
+        }
+        Some(_) => return Ok(()),
+        None => lines.push(line),
     }
-    lines.push(line);
     state::upsert_block(ctx, NAME, file, NAME, &lines.join("\n"), &|_: &str| false)?;
     Ok(())
 }
@@ -312,6 +348,59 @@ mod tests {
         assert_eq!(odd(&mut t, &["path", "add", "/opt/x"]), Exit::Done);
         let text = std::fs::read_to_string(t.home().join(".profile")).unwrap();
         assert!(text.contains(r#"export PATH="/opt/x:$PATH""#), "{text}");
+    }
+
+    #[test]
+    fn a_special_character_in_a_dir_is_only_text() {
+        let dir = r#"/opt/$(id)`id`"\$HOME\x"#;
+        let mut t = unix("/bin/bash");
+        for _ in 0..2 {
+            assert_eq!(odd(&mut t, &["path", "add", dir]), Exit::Done);
+        }
+        let text = std::fs::read_to_string(t.home().join(".profile")).unwrap();
+        let line = r#"export PATH="/opt/\$(id)\`id\`\"\\\$HOME\\x:$PATH""#;
+        assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{text}");
+        assert_eq!(line_dir(line).as_deref(), Some(dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_reads_the_name_of_the_dir() {
+        let dir = r#"/opt/$(echo x)`echo y`"\$HOME\x 'é"#;
+        let script = format!("PATH=/bin; {}; printf %s \"$PATH\"", export_line(dir));
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let path = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(path, format!("{dir}:/bin"));
+    }
+
+    #[test]
+    fn add_again_corrects_the_line_of_an_older_odd() {
+        let mut t = unix("/bin/bash");
+        let old = "export PATH=\"/opt/$A:$PATH\"\nexport PATH=\"$HOME/b:$PATH\"";
+        let file = t.home().join(".profile");
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(&file, crate::block::upsert("", NAME, old, "#")).unwrap();
+        odd(&mut t, &["path", "add", "/opt/$A"]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            crate::block::body(&text, NAME, "#").unwrap(),
+            "export PATH=\"/opt/\\$A:$PATH\"\nexport PATH=\"$HOME/b:$PATH\""
+        );
+    }
+
+    #[test]
+    fn a_dir_that_path_cannot_hold_is_refused() {
+        let mut t = unix("/bin/bash");
+        for dir in ["/opt/a:b", "/opt/a\nb"] {
+            assert_eq!(odd(&mut t, &["path", "add", dir]), Exit::Failed);
+        }
+        assert!(!t.home().join(".profile").exists());
+        let mut t = windows();
+        assert_eq!(odd(&mut t, &["path", "add", r"C:\a;b"]), Exit::Failed);
+        assert!(written(&t).is_empty());
     }
 
     #[test]
