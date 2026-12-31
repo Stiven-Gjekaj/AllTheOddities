@@ -362,10 +362,7 @@ fn backend_state(ctx: &Ctx<'_>, cli: &str) -> String {
 /// The steps that give back the state that was there. A computer that was on
 /// a tailnet stays on it.
 fn undo_steps(cli: &str, state: &str, ssh_was_off: bool) -> Vec<Undo> {
-    let step = |args: &[&str]| Undo::Run {
-        program: cli.to_owned(),
-        args: args.iter().map(|a| (*a).to_owned()).collect(),
-    };
+    let step = |args: &[&str]| Undo::run(cli, args);
     let mut steps = match state {
         "Running" | "Starting" | "NeedsMachineAuth" => vec![],
         "Stopped" => vec![step(&["down"])],

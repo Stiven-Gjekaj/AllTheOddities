@@ -54,6 +54,14 @@ pub enum Undo {
 }
 
 impl Undo {
+    /// The step that runs a command.
+    pub fn run(program: &str, args: &[&str]) -> Undo {
+        Undo::Run {
+            program: program.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Undo::RemoveBlock { path, name, .. } => {

@@ -43,10 +43,7 @@ impl Oddity for Remote {
                     ctx.say("Screen Sharing is on already. odd changed nothing.");
                     return Ok(Exit::Done);
                 }
-                let undo = Undo::Run {
-                    program: "launchctl".into(),
-                    args: vec!["unload".into(), "-w".into(), MAC_PLIST.into()],
-                };
+                let undo = Undo::run("launchctl", &["unload", "-w", MAC_PLIST]);
                 state::record(ctx, NAME, undo.clone())?;
                 ctx.change_ok("launchctl", &["load", "-w", MAC_PLIST])?;
                 // launchctl load can print an error and still give a success.
@@ -100,10 +97,7 @@ impl Oddity for Remote {
                     bail!("this Linux has no grdctl, so odd cannot turn on GNOME Remote Desktop");
                 }
                 if !rdp_is_on(&ctx.query("grdctl", &["status"])?.stdout) {
-                    let undo = Undo::Run {
-                        program: "grdctl".into(),
-                        args: vec!["rdp".into(), "disable".into()],
-                    };
+                    let undo = Undo::run("grdctl", &["rdp", "disable"]);
                     state::record(ctx, NAME, undo.clone())?;
                     if let Err(why) = ctx.change_ok("grdctl", &["rdp", "enable"]) {
                         state::forget(ctx, NAME, &|s| *s == undo)?;

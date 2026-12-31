@@ -228,14 +228,7 @@ pub fn windows_line(args: &[String]) -> String {
 }
 
 fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
-    state::record(
-        ctx,
-        NAME,
-        Undo::Run {
-            program: program.into(),
-            args: args.iter().map(|s| (*s).to_owned()).collect(),
-        },
-    )
+    state::record(ctx, NAME, Undo::run(program, args))
 }
 
 /// Writes a new file, and records that undo deletes it.

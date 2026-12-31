@@ -36,11 +36,7 @@ pub(super) fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<
 }
 
 fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
-    let step = Undo::Run {
-        program: program.into(),
-        args: args.iter().map(|s| (*s).to_owned()).collect(),
-    };
-    state::record(ctx, NAME, step)
+    state::record(ctx, NAME, Undo::run(program, args))
 }
 
 /// Turns on the SSH server. Records an undo step for each part that `odd`

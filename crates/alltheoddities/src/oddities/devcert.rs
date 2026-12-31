@@ -271,11 +271,7 @@ fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
 }
 
 fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
-    let step = Undo::Run {
-        program: program.into(),
-        args: args.iter().map(|s| (*s).to_owned()).collect(),
-    };
-    state::record(ctx, NAME, step)
+    state::record(ctx, NAME, Undo::run(program, args))
 }
 
 /// The SHA-1 fingerprint of a certificate, in the form that `security` uses.

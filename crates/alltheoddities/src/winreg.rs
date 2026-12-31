@@ -161,10 +161,7 @@ pub fn undo_step(key: &str, name: &str, before: Option<(String, String)>) -> Und
         Some((kind, data)) => vec!["add", key, "/v", name, "/t", kind, "/d", data, "/f"],
         None => vec!["delete", key, "/v", name, "/f"],
     };
-    Undo::Run {
-        program: "reg".into(),
-        args: args.into_iter().map(str::to_owned).collect(),
-    }
+    Undo::run("reg", &args)
 }
 
 /// True when a delete of [`undo_step`] failed because the value is gone. The
