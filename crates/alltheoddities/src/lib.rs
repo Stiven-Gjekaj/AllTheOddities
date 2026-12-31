@@ -35,10 +35,14 @@ pub fn run() -> i32 {
     }
     let argv: Vec<OsString> = std::env::args_os().collect();
     let flag = |f: &str| argv.iter().any(|a| a == f);
-    let env = unicode(std::env::vars_os());
+    let mut env = unicode(std::env::vars_os());
     let home = home_of(&env).unwrap_or_default();
     let host = host::Host::current();
-    let home = sudo_home(&env, host.os).unwrap_or(home);
+    let (sudo_home, shell) = sudo_person(&env, host.os, &run::HostRunner);
+    let home = sudo_home.unwrap_or(home);
+    if let Some(shell) = shell {
+        env.insert("SHELL".into(), shell);
+    }
     let state_dir = match host.os {
         host::Os::Windows => env
             .get("LOCALAPPDATA")
@@ -89,27 +93,39 @@ fn home_of(env: &HashMap<String, String>) -> Option<PathBuf> {
         .find(|path| path.is_absolute())
 }
 
-/// Under sudo, the home directory of the person who ran sudo, not of root.
-fn sudo_home(env: &HashMap<String, String>, os: host::Os) -> Option<PathBuf> {
-    let user = env.get("SUDO_USER")?;
+/// Under sudo, the home directory and the shell of the person who ran sudo.
+/// sudo sets `HOME` and `SHELL` to those of root on most hosts.
+fn sudo_person(
+    env: &HashMap<String, String>,
+    os: host::Os,
+    runner: &dyn run::Runner,
+) -> (Option<PathBuf>, Option<String>) {
+    let Some(user) = env.get("SUDO_USER") else {
+        return (None, None);
+    };
+    let ask = |program: &str, args: &[&str]| {
+        let out = runner.run(program, args).ok().filter(|o| o.success());
+        out.map(|o| o.stdout.trim().to_owned()).unwrap_or_default()
+    };
+    let full = |text: Option<&str>| text.filter(|t| t.starts_with('/')).map(str::to_owned);
     if os == host::Os::MacOs {
-        return Some(PathBuf::from("/Users").join(user));
+        let home = format!("/Users/{user}");
+        let line = ask("/usr/bin/dscl", &[".", "-read", &home, "UserShell"]);
+        let shell = full(line.strip_prefix("UserShell:").map(str::trim));
+        return (Some(home.into()), shell);
     }
-    let out = std::process::Command::new("getent")
-        .args(["passwd", user])
-        .output()
-        .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).into_owned();
-    line.trim()
-        .split(':')
-        .nth(5)
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    let line = ask("getent", &["passwd", user]);
+    let mut fields = line.split(':').skip(5);
+    let home = full(fields.next());
+    (home.map(PathBuf::from), full(fields.next()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::Os;
+    use crate::run::Output;
+    use crate::testing::FakeRunner;
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         let own = |(k, v): &(&str, &str)| ((*k).to_owned(), (*v).to_owned());
@@ -134,5 +150,30 @@ mod tests {
         assert_eq!(home(&[("HOME", ""), user]), Some("/u".into()));
         assert_eq!(home(&[("HOME", "x")]), None);
         assert_eq!(home(&[]), None);
+    }
+
+    #[test]
+    fn under_sudo_the_home_and_the_shell_are_of_the_person() {
+        let sudo = env(&[("SUDO_USER", "ann"), ("SHELL", "/bin/bash")]);
+        let runner = FakeRunner::default();
+        let line = "ann:x:1000:1000:Ann:/data/ann:/usr/bin/fish\n";
+        runner.answer("getent", &["passwd", "ann"], Output::ok(line));
+        let read = ["/usr/bin/dscl", ".", "-read", "/Users/ann", "UserShell"];
+        runner.answer(read[0], &read[1..], Output::ok("UserShell: /bin/zsh\n"));
+        assert_eq!(
+            sudo_person(&sudo, Os::Linux, &runner),
+            (Some("/data/ann".into()), Some("/usr/bin/fish".into()))
+        );
+        assert_eq!(
+            sudo_person(&sudo, Os::MacOs, &runner),
+            (Some("/Users/ann".into()), Some("/bin/zsh".into()))
+        );
+    }
+
+    #[test]
+    fn without_sudo_no_command_runs() {
+        let runner = FakeRunner::default();
+        assert_eq!(sudo_person(&env(&[]), Os::Linux, &runner), (None, None));
+        assert!(runner.calls().is_empty());
     }
 }
