@@ -1,6 +1,6 @@
 //! The "out" part of `odd ssh`: connect from this computer to GitHub.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::ArgMatches;
@@ -20,17 +20,20 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         ctx.say("Run odd ssh --out without sudo, so the key belongs to you. It changed nothing.");
         return Ok(Exit::Usage);
     }
-    let key = super::key_path(m, ctx);
+    let key = full_path(super::key_path(m, ctx), ctx.host.os)?;
     let os = ctx.host.os;
-    let ssh_dir = key
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| ctx.home.join(".ssh"));
+    let ssh_dir = ctx.home.join(".ssh");
 
-    // 1. The directory. SSH refuses keys in a directory that others can read.
+    // 1. The directory. SSH refuses a directory that others can write to.
     ctx.make_dir(&ssh_dir)?;
     if os != Os::Windows {
         chmod(ctx, "700", &ssh_dir)?;
+    }
+    // The key can be in another directory. One that is there can be for other
+    // people too, so odd does not change its mode.
+    let dir = key.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir.filter(|d| !d.exists()) {
+        ctx.make_private_dir(dir)?;
     }
 
     // 2. The key. A key that exists is kept: a deleted key cannot come back.
@@ -118,6 +121,17 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         ctx.say(text.trim());
         Ok(Exit::Failed)
     }
+}
+
+/// The absolute path of the key. The config needs it: SSH reads a relative
+/// path from the directory that a person is in.
+fn full_path(key: PathBuf, os: Os) -> Result<PathBuf> {
+    // The tests give a path of Windows on another system too.
+    let drive = os == Os::Windows && key.to_string_lossy().chars().nth(1) == Some(':');
+    if drive {
+        return Ok(key);
+    }
+    Ok(std::path::absolute(&key)?)
 }
 
 fn chmod(ctx: &mut Ctx<'_>, mode: &str, path: &Path) -> Result<()> {
@@ -320,6 +334,44 @@ mod tests {
         assert_eq!(odd(&mut t, &[]), Exit::Usage);
         assert!(t.runner.calls().is_empty());
         assert!(t.output().contains("without sudo"), "{}", t.output());
+    }
+
+    #[test]
+    fn the_key_option_keeps_the_mode_of_a_folder_that_was_there() {
+        let mut t = host(Os::Linux);
+        let shared = t.dir.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let key = shared.join("k").to_string_lossy().into_owned();
+        assert_eq!(odd(&mut t, &["--key", &key]), Exit::Done);
+        let ssh_dir = t.home().join(".ssh").to_string_lossy().into_owned();
+        let modes: Vec<_> = t.runner.calls();
+        let dirs: Vec<_> = modes.iter().filter(|c| c.contains(&"700".into())).collect();
+        assert_eq!(dirs, [&["chmod", "700", &ssh_dir].map(str::to_owned)]);
+    }
+
+    #[test]
+    fn a_folder_that_odd_makes_for_the_key_is_private() {
+        let mut t = host(Os::Linux);
+        let dir = t.dir.path().join("new");
+        let key = dir.join("k").to_string_lossy().into_owned();
+        assert_eq!(odd(&mut t, &["--key", &key]), Exit::Done);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn a_relative_key_path_becomes_absolute() {
+        let mut t = host(Os::Linux);
+        t.dry_run = true;
+        assert_eq!(odd(&mut t, &["--key", "k"]), Exit::Done);
+        let full = std::env::current_dir().unwrap().join("k");
+        let want = format!("-f {}", full.display());
+        assert!(t.output().contains(&want), "{}", t.output());
     }
 
     #[test]
