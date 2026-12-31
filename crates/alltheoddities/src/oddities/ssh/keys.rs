@@ -76,11 +76,17 @@ fn count_keys(text: &str) -> usize {
     text.lines().filter(|line| lets_log_in(line)).count()
 }
 
-/// The number of keys that let a person log in, in the file of the keys.
-pub fn count(ctx: &Ctx<'_>) -> usize {
-    std::fs::read(authorized_keys_path(ctx))
+/// Makes sure that the server takes the keys that are in the file already.
+/// Gives the number of keys that let a person log in.
+pub fn present(ctx: &mut Ctx<'_>) -> Result<usize> {
+    let path = authorized_keys_path(ctx);
+    let count = std::fs::read(&path)
         .map(|bytes| count_keys(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if count > 0 {
+        protect(ctx, &path)?;
+    }
+    Ok(count)
 }
 
 /// Reads the public keys of a GitHub user. It gives an error also when `odd`
@@ -120,10 +126,10 @@ pub fn add(ctx: &mut Ctx<'_>, user: &str, keys: &[String]) -> Result<usize> {
     }
     let count = count_keys(&text);
     if added == 0 {
-        if count == 0 {
+        if keys.is_empty() {
             ctx.say(&format!("GitHub has no public key for {user}."));
         }
-        return Ok(count);
+        return present(ctx);
     }
     let step = Undo::RestoreFile {
         path: path.clone(),
@@ -166,16 +172,36 @@ fn protect(ctx: &mut Ctx<'_>, path: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    ctx.change("chmod", &["600", &p])?;
-    if let Some(user) = ctx.env.get("SUDO_USER").cloned() {
-        let dir = path
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        ctx.change("chown", &[&user, &dir])?;
-        ctx.change("chown", &[&user, &p])?;
+    let dir = path.parent().unwrap_or(path).to_string_lossy().into_owned();
+    for (mode, path) in [("700", &dir), ("600", &p)] {
+        let out = ctx.change("chmod", &[mode, path])?;
+        if !out.success() {
+            bail!("chmod {mode} {path} failed: {}", out.reason());
+        }
+    }
+    if others_can_change(&ctx.home) {
+        let home = ctx.home.display();
+        bail!(
+            "other users can change {home}, so the SSH server refuses the keys in it. \
+             Run chmod go-w {home}, then run odd ssh --in again"
+        );
     }
     Ok(())
+}
+
+/// True when the mode of a folder lets another user write in it.
+fn others_can_change(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dir.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o022 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +223,13 @@ mod tests {
         t.http.page("https://github.com/you.keys", KEYS);
         t.runner.answer("chmod", &[], Output::ok(""));
         t.runner.answer("icacls", &[], Output::ok(""));
+        std::fs::create_dir_all(t.home()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(t.home(), mode).unwrap();
+        }
         t
     }
 
@@ -311,7 +344,7 @@ mod tests {
             t.runner
                 .calls()
                 .iter()
-                .any(|c| c[0] == "chown" && c[1] == "you")
+                .any(|c| c[0] == "chown" && c.contains(&"you".to_owned()))
         );
     }
 

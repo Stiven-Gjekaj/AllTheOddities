@@ -128,7 +128,7 @@ fn inbound(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<bool> {
     server::enable(ctx)?;
     let count = match &user {
         Some(user) => keys::add(ctx, user, &new).map_err(|e| format!("{e:#}")),
-        None => Ok(keys::count(ctx)),
+        None => keys::present(ctx).map_err(|e| format!("{e:#}")),
     };
     let mut good = count.is_ok();
     if !m.get_flag("keep-passwords") {
@@ -254,7 +254,28 @@ mod tests {
         t.runner.answer("chmod", &[], Output::ok(""));
         t.http
             .page("https://github.com/you.keys", "ssh-ed25519 AAAA1\n");
+        make_home(&t);
         t
+    }
+
+    /// Makes a home directory with the mode 755. The mode of a new one depends
+    /// on the settings of the person who runs the tests.
+    fn make_home(t: &TestCtx) {
+        std::fs::create_dir_all(t.home()).unwrap();
+        set_mode(&t.home(), 0o755);
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let _ = (path, mode);
+    }
+
+    fn ran(t: &TestCtx, call: &[&str]) -> bool {
+        t.runner.calls().iter().any(|c| c == call)
     }
 
     fn put(path: &std::path::Path, bytes: &[u8]) {
@@ -332,6 +353,43 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_was_there_gets_the_mode_that_the_server_wants() {
+        for user in ["you", ""] {
+            let mut t = ssh_host();
+            let path = t.home().join(".ssh/authorized_keys");
+            put(&path, b"ssh-ed25519 AAAA1\n");
+            t.ask.push(user);
+            assert_eq!(odd(&mut t, &["--in"]), Exit::Done);
+            let (dir, file) = (path.parent().unwrap(), path.to_string_lossy());
+            assert!(ran(&t, &["chmod", "600", &file]), "{user:?}");
+            assert!(ran(&t, &["chmod", "700", &dir.to_string_lossy()]));
+            assert!(passwords_off(&t));
+        }
+    }
+
+    #[test]
+    fn a_failed_change_of_the_mode_keeps_passwords_on() {
+        let mut t = ssh_host();
+        t.runner
+            .answer("chmod", &["600"], Output::fail(1, "Read-only file system"));
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Failed);
+        assert!(!passwords_off(&t));
+        assert!(t.output().contains("Read-only"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_others_can_change_keeps_passwords_on() {
+        let mut t = ssh_host();
+        set_mode(&t.home(), 0o775);
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Failed);
+        assert!(!passwords_off(&t));
+        assert!(t.output().contains("chmod go-w"), "{}", t.output());
+    }
+
+    #[test]
     fn in_asks_for_the_github_user() {
         let mut t = linux_server_on();
         t.ask.push("you");
@@ -353,6 +411,7 @@ mod tests {
     fn a_second_run_records_no_step_twice() {
         let mut t = TestCtx::new(Os::Linux);
         t.distro = Some("ubuntu".into());
+        make_home(&t);
         t.runner
             .answer("systemctl", &["cat", "ssh"], Output::ok("[Unit]\n"));
         t.runner
