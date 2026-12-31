@@ -180,7 +180,7 @@ fn windows(ctx: &Ctx<'_>) -> Vec<Place> {
     // A test gives these folders in the environment, so it never reads the
     // folders of the computer that runs it.
     let mut folder = |part, var: &str, below: &str, take| {
-        if let Some(root) = env(ctx, var) {
+        if let Some(root) = ctx.var(var) {
             let mut path = PathBuf::from(root);
             path.extend(below.split('\\').filter(|s| !s.is_empty()));
             let name = path.to_string_lossy().into_owned();
@@ -246,14 +246,6 @@ fn system(ctx: &Ctx<'_>, part: Part, path: &str, take: Take) -> Place {
 
 fn home(ctx: &Ctx<'_>, part: Part, path: &str, take: Take) -> Place {
     place(part, &format!("~/{path}"), scan(&ctx.home.join(path), take))
-}
-
-/// A variable of Windows, where the letter case of a name does not count.
-fn env<'a>(ctx: &'a Ctx<'_>, name: &str) -> Option<&'a str> {
-    ctx.env
-        .iter()
-        .find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_empty())
-        .map(|(_, v)| v.as_str())
 }
 
 /// Items with a name and no state.
