@@ -54,6 +54,11 @@ pub trait Oddity: Sync {
         false
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> anyhow::Result<Exit>;
+    /// True when the changes belong to one person, and `sudo` reaches the
+    /// settings of root in their place. Then undo under `sudo` does nothing.
+    fn no_undo_under_sudo(&self, _os: Os) -> bool {
+        false
+    }
     /// Runs before the first undo step, for a warning to the person.
     fn before_undo(&self, _ctx: &mut Ctx<'_>) {}
     /// True when a run can wait for a long time before its first change. Then
@@ -185,6 +190,11 @@ fn run_undo(oddity: &dyn Oddity, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
         ctx.say(&format!(
             "odd {name} changes nothing, so it has nothing to undo."
         ));
+        return Exit::Usage;
+    }
+    if ctx.env.contains_key("SUDO_USER") && oddity.no_undo_under_sudo(ctx.host.os) {
+        ctx.say("These settings belong to one person, and sudo changes the ones of root.");
+        ctx.say(&format!("Run odd {name} --undo without sudo."));
         return Exit::Usage;
     }
     // Before the first step: with half of the steps undone, a server can

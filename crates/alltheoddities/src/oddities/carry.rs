@@ -459,17 +459,40 @@ fn apply_file(ctx: &mut Ctx<'_>, from: &Path, to: &Path, came: Option<SystemTime
         after_sha256: state::sha256_hex(text.as_bytes()),
     };
     state::record(ctx, NAME, step)?;
+    let is_new = !to.exists();
     let ssh = ctx.home.join(".ssh");
     if to.starts_with(&ssh) {
         if !ssh.exists() {
             ctx.make_private_dir(&ssh)?;
         }
-        ctx.write_private(to, &text)
+        ctx.write_private(to, &text)?;
     } else if is_private(from) {
-        ctx.write_private(to, &text)
+        ctx.write_private(to, &text)?;
     } else {
-        ctx.write_file(to, &text)
+        ctx.write_file(to, &text)?;
     }
+    if is_new && !ctx.dry_run {
+        let done = keep_run_mode(from, to);
+        done.with_context(|| format!("could not set the mode of {}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// Lets a new file run as a program when the one that came can. The other parts
+/// of its mode stay.
+fn keep_run_mode(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if from.metadata()?.permissions().mode() & 0o100 != 0 {
+            let mode = to.metadata()?.permissions().mode();
+            // Each user who can read the file can run it.
+            let mode = mode | ((mode & 0o444) >> 2);
+            std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    let _ = (from, to);
+    Ok(())
 }
 
 /// True for a file with a private key. No record can hold its text.
@@ -960,5 +983,26 @@ mod tests {
         assert!(!record.contains("PRIVATE") && !record.contains("id_ed25519"));
         let new = t.state_dir().join("carry/not-copied/.ssh/id_ed25519");
         assert_eq!(text(new), "new\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_came_can_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        let mut t = host();
+        came(&t, TAR, "bin/tool=#!/bin/sh\nnotes.txt=new\n");
+        t.runner.effect("tar", |args| {
+            let tool = Path::new(args.last().unwrap()).join("bin/tool");
+            if tool.exists() {
+                std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        });
+        let notes = t.home().join("notes.txt");
+        let before = mode(&notes);
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+        assert_eq!(mode(&t.home().join("bin/tool")) & 0o100, 0o100);
+        // A file that was there keeps its own mode.
+        assert_eq!(mode(&notes), before);
     }
 }

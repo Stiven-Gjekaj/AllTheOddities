@@ -314,9 +314,13 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             write_new(ctx, &path, &text)?;
             undo_run(ctx, "systemctl", &["--user", "disable", "--now", &unit])?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
-            ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
             if old == Entry::Odd {
+                // `enable --now` keeps an old command that runs. With both, a
+                // command that ended starts two times.
+                ok(ctx, "systemctl", &["--user", "enable", &unit])?;
                 ok(ctx, "systemctl", &["--user", "restart", &unit])?;
+            } else {
+                ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
             }
         }
         Os::Windows => {
@@ -815,5 +819,50 @@ mod tests {
         assert!(t.output().contains("sync"), "{}", t.output());
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(t.runner.calls().iter().any(|c| c[1] == "delete"));
+    }
+
+    #[test]
+    fn a_second_add_runs_the_command_one_time() {
+        let mut t = host(Os::Linux);
+        odd(&mut t, &["add", "sync", "--", "/bin/a"]);
+        let first = t.runner.calls().len();
+        odd(&mut t, &["add", "sync", "--", "/bin/b"]);
+        let calls = t.runner.calls();
+        // `enable --now` and `restart` each start a command that ended.
+        let starts = |c: &&Vec<String>| c.iter().any(|a| a == "--now" || a == "restart");
+        let starts: Vec<_> = calls[first..].iter().filter(starts).collect();
+        assert_eq!(starts.len(), 1, "{starts:?}");
+    }
+
+    #[test]
+    fn undo_goes_on_when_the_file_of_a_command_is_gone() {
+        for (os, program, args, rel) in [
+            (
+                Os::Linux,
+                "systemctl",
+                ["--user", "disable"],
+                ".config/systemd/user/odd-sync.service",
+            ),
+            (
+                Os::MacOs,
+                "launchctl",
+                ["unload", "-w"],
+                "Library/LaunchAgents/com.odd.sync.plist",
+            ),
+        ] {
+            let mut t = host(os);
+            odd(&mut t, &ARGS);
+            let refused = Output::fail(1, "it does not exist");
+            t.runner.answer(program, &args, refused);
+            // The file is there, so the error counts.
+            let record = t.state_dir().join("autostart.json");
+            let steps = std::fs::read(&record).unwrap();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+            // Version 2026.12.1 left the steps of a command that it removed.
+            std::fs::write(&record, steps).unwrap();
+            assert!(!t.home().join(rel).exists());
+            t.out.clear();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Done, "{}", t.output());
+        }
     }
 }
