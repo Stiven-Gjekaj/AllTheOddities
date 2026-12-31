@@ -24,6 +24,8 @@ pub struct Ctx<'a> {
     /// A directory that stands for `/` or `C:\`, for the tests. None in a
     /// real run.
     pub root: Option<PathBuf>,
+    /// The command that starts this program again, for a hint.
+    pub program: String,
     pub is_admin: bool,
     /// True when this run changes the system, so its undo needs an
     /// administrator too. `odd` sets it when `needs_admin` is true. An oddity
@@ -314,6 +316,34 @@ impl Ctx<'_> {
             return Ok(());
         }
         std::fs::remove_file(path).with_context(|| format!("could not delete {}", path.display()))
+    }
+
+    /// Prints how to run `odd` again as an administrator, with these arguments.
+    pub fn say_run_again(&mut self, args: &[String]) {
+        let line = self.command_line(args);
+        self.say(&match self.host.os {
+            Os::Windows => {
+                format!("Run again in a PowerShell that runs as administrator: {line}")
+            }
+            _ => format!("Run again with: sudo {line}"),
+        });
+    }
+
+    /// A line that runs `odd` with these arguments, for the person to copy.
+    pub fn command_line(&self, args: &[String]) -> String {
+        let plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,".contains(c);
+        let mut line = String::new();
+        for arg in std::iter::once(&self.program).chain(args) {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&match self.host.os {
+                _ if !arg.is_empty() && arg.chars().all(plain) => arg.clone(),
+                Os::Windows => format!("'{}'", arg.replace('\'', "''")),
+                _ => crate::profile::sh_quote(arg),
+            });
+        }
+        line
     }
 
     /// Prints one line that says that a change is made. In dry-run it prints
@@ -627,5 +657,18 @@ mod tests {
         assert!(!path.exists());
         assert!(t.output().contains("would write"), "{}", t.output());
         assert!(t.output().contains("would make"), "{}", t.output());
+    }
+
+    #[test]
+    fn the_line_to_run_again_quotes_each_argument() {
+        let args = ["env", "set", "A", "b c", "it's", ""].map(String::from);
+        let mut t = TestCtx::new(Os::Linux);
+        t.ctx().say_run_again(&args);
+        let want = r"Run again with: sudo odd env set A 'b c' 'it'\''s' ''";
+        assert_eq!(t.output().trim(), want);
+        let mut t = TestCtx::new(Os::Windows);
+        t.ctx().say_run_again(&args);
+        let want = "as administrator: odd env set A 'b c' 'it''s' ''";
+        assert!(t.output().contains(want), "{}", t.output());
     }
 }

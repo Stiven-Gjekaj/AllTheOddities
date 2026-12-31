@@ -207,6 +207,7 @@ impl TestCtx {
             state_dir: self.state_dir(),
             env: self.env.clone(),
             root: Some(self.dir.path().join("sys")),
+            program: "odd".into(),
             is_admin: self.is_admin,
             system_change: false,
             runner: &self.runner,

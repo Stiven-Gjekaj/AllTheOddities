@@ -23,7 +23,7 @@ pub mod winreg;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Run the command that the person typed, and give the exit code.
 pub fn run() -> i32 {
@@ -60,11 +60,12 @@ pub fn run() -> i32 {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut ctx = ctx::Ctx {
-        host,
         home,
         state_dir,
         env,
         root: None,
+        program: program(std::env::current_exe().ok(), host.os),
+        host,
         is_admin: host::is_admin(),
         system_change: false,
         http: &net::HostHttp,
@@ -74,6 +75,29 @@ pub fn run() -> i32 {
         out: &mut out,
     };
     oddity::dispatch(argv, &mut ctx, oddity::ODDITIES) as i32
+}
+
+/// The name of this program for a command line: its full path when `sudo` does
+/// not find it. On Linux, `sudo` looks only in the folders of the system.
+fn program(exe: Option<PathBuf>, os: host::Os) -> String {
+    const SYSTEM: [&str; 6] = [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ];
+    match exe {
+        Some(exe) if os != host::Os::Windows => {
+            if SYSTEM.iter().any(|dir| exe == Path::new(dir).join("odd")) {
+                "odd".into()
+            } else {
+                exe.to_string_lossy().into_owned()
+            }
+        }
+        _ => "odd".into(),
+    }
 }
 
 /// The variables that are Unicode text. `odd` needs no other one, and
@@ -175,5 +199,17 @@ mod tests {
         let runner = FakeRunner::default();
         assert_eq!(sudo_person(&env(&[]), Os::Linux, &runner), (None, None));
         assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn a_program_that_sudo_does_not_find_has_its_full_path() {
+        let name = |exe: &str, os| program(Some(exe.into()), os);
+        assert_eq!(name("/usr/local/bin/odd", Os::Linux), "odd");
+        assert_eq!(name("/usr/bin/odd", Os::MacOs), "odd");
+        let home = "/home/you/.local/bin/odd";
+        assert_eq!(name(home, Os::Linux), home);
+        assert_eq!(name("/usr/bin/odd-new", Os::Linux), "/usr/bin/odd-new");
+        assert_eq!(name(home, Os::Windows), "odd");
+        assert_eq!(program(None, Os::Linux), "odd");
     }
 }

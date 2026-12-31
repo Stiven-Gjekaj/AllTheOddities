@@ -161,16 +161,10 @@ pub fn dispatch(argv: Vec<OsString>, ctx: &mut Ctx<'_>, oddities: &[&dyn Oddity]
 
 /// Says that this run needs an administrator, and how to run it again.
 fn needs_admin(name: &str, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
-    let again = format!("odd {}", args.join(" "));
     ctx.say(&format!(
         "odd {name} needs an administrator. It changed nothing."
     ));
-    match ctx.host.os {
-        Os::Windows => ctx.say(&format!(
-            "Run again in a PowerShell that runs as administrator: {again}"
-        )),
-        _ => ctx.say(&format!("Run again with: sudo {again}")),
-    }
+    ctx.say_run_again(args);
     Exit::NeedsAdmin
 }
 
