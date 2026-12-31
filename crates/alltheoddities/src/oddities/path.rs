@@ -182,7 +182,7 @@ const ENV_KEY: &str = r"HKCU\Environment";
 
 /// The user Path of Windows, as the registry keeps it, with %VARIABLES%.
 fn windows_read(ctx: &Ctx<'_>) -> Result<String> {
-    Ok(crate::winreg::read(ctx, ENV_KEY, "Path")?
+    Ok(crate::winreg::read_exact(ctx, ENV_KEY, "Path")?
         .map(|(_, data)| data)
         .unwrap_or_default())
 }
@@ -229,7 +229,11 @@ fn windows_remove(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
         .split(';')
         .filter(|e| !same_entry(e, dir, Os::Windows))
         .collect();
-    windows_write(&kept.join(";"), ctx)
+    let kept = kept.join(";");
+    if kept == now {
+        return Ok(());
+    }
+    windows_write(&kept, ctx)
 }
 
 fn list(ctx: &mut Ctx<'_>) {
@@ -401,12 +405,28 @@ mod tests {
         );
     }
 
-    const REG_OUT: &str = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin;C:\\Tools\r\n\r\n";
+    const USER_PATH: &str = r"%USERPROFILE%\bin;C:\Tools";
+
+    /// The user Path that Windows now has.
+    fn user_path(t: &TestCtx, value: &str) {
+        let answer = crate::winreg::exact("ExpandString", value);
+        t.runner.answer("powershell", &[], answer);
+    }
+
+    /// Each value that `odd` wrote to the user Path.
+    fn written(t: &TestCtx) -> Vec<String> {
+        t.runner
+            .calls()
+            .into_iter()
+            .filter(|c| c[0] == "reg" && c[1] == "add")
+            .map(|c| c[c.iter().position(|a| a == "/d").unwrap() + 1].clone())
+            .collect()
+    }
 
     fn windows() -> TestCtx {
         let mut t = TestCtx::new(Os::Windows);
         t.env.insert("PATH".into(), r"C:\Windows;C:\Tools".into());
-        t.runner.answer("reg", &["query"], Output::ok(REG_OUT));
+        user_path(&t, USER_PATH);
         t.runner.answer("reg", &["add"], Output::ok(""));
         t
     }
@@ -430,28 +450,39 @@ mod tests {
     fn windows_undo_removes_only_that_entry() {
         let mut t = windows();
         odd(&mut t, &["path", "add", r"C:\Odd"]);
-        let mut u = windows();
-        u.runner.answer(
-            "reg",
-            &["query"],
-            Output::ok(&REG_OUT.replace(r"C:\Tools", r"C:\Tools;c:\odd\")),
-        );
-        // The state of the first run moves to the second test context.
-        std::fs::create_dir_all(u.state_dir()).unwrap();
-        std::fs::copy(
-            t.state_dir().join("path.json"),
-            u.state_dir().join("path.json"),
-        )
-        .unwrap();
-        assert_eq!(odd(&mut u, &["path", "--undo"]), Exit::Done);
-        let add = u
-            .runner
-            .calls()
-            .into_iter()
-            .find(|c| c[1] == "add")
-            .unwrap();
-        let value = &add[add.iter().position(|a| a == "/d").unwrap() + 1];
-        assert_eq!(value, r"%USERPROFILE%\bin;C:\Tools");
+        user_path(&t, &format!(r"{USER_PATH};c:\odd\"));
+        assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
+        assert_eq!(written(&t).last().unwrap(), USER_PATH);
+    }
+
+    #[test]
+    fn windows_keeps_a_letter_outside_of_ascii() {
+        let mut t = windows();
+        user_path(&t, "C:\\Users\\Jos\u{e9}\\bin");
+        odd(&mut t, &["path", "add", r"C:\Odd"]);
+        assert_eq!(written(&t), ["C:\\Users\\Jos\u{e9}\\bin;C:\\Odd"]);
+    }
+
+    #[test]
+    fn windows_writes_nothing_when_it_cannot_read_the_path() {
+        let mut t = windows();
+        let denied = Output::fail(1, "Requested registry access is not allowed.");
+        t.runner.answer("powershell", &[], denied.clone());
+        assert_eq!(odd(&mut t, &["path", "add", r"C:\Odd"]), Exit::Failed);
+        user_path(&t, USER_PATH);
+        assert_eq!(odd(&mut t, &["path", "add", r"C:\Odd"]), Exit::Done);
+        t.runner.answer("powershell", &[], denied);
+        assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Failed);
+        assert_eq!(written(&t).len(), 1, "only the add wrote");
+    }
+
+    #[test]
+    fn windows_undo_of_an_entry_that_is_gone_writes_nothing() {
+        let mut t = windows();
+        odd(&mut t, &["path", "add", r"C:\Odd"]);
+        user_path(&t, "C:\\Tools;;");
+        assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
+        assert_eq!(written(&t).len(), 1);
     }
 
     #[test]
