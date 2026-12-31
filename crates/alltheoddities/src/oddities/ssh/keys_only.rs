@@ -90,13 +90,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
             // 50-cloud-init.conf of Ubuntu, can turn passwords on first. Ask
             // sshd for the value that it uses.
             let effective = ctx.query(sshd, &["-T"])?;
-            let on = effective
-                .stdout
-                .lines()
-                .map(|l| l.trim().to_lowercase())
-                .find(|l| l.starts_with("passwordauthentication "))
-                .filter(|l| l != "passwordauthentication no");
-            Ok(match on {
+            Ok(match still_on(&effective.stdout) {
                 Some(line) => {
                     Output::fail(1, &format!("another file wins: sshd still says {line}"))
                 }
@@ -127,6 +121,30 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     ctx.say("The SSH server accepts keys only.");
     ctx.say("Test a key login from a second window before you close this one.");
     Ok(())
+}
+
+/// The value of a setting in the text of `sshd -T`.
+fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+/// The first setting of `sshd -T` with which the server still asks for a
+/// password. PAM asks for it through the other two names, and a server has
+/// only one of them or both.
+fn still_on(text: &str) -> Option<String> {
+    [
+        "passwordauthentication",
+        "kbdinteractiveauthentication",
+        "challengeresponseauthentication",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        let value = setting(text, name)?;
+        (!value.eq_ignore_ascii_case("no")).then(|| format!("{name} {value}"))
+    })
 }
 
 /// True when root runs `odd` with no `sudo`, as after `su -`. Then the keys go
@@ -258,6 +276,27 @@ mod tests {
             !t.runner.calls().iter().any(|c| c[0] == "systemctl"),
             "no restart"
         );
+    }
+
+    /// Runs the step on a server whose `sshd -T` also says these lines. True
+    /// when passwords are off.
+    fn off_with(lines: &str) -> bool {
+        let mut t = host(Os::Linux, WITH_INCLUDE);
+        let text = format!("passwordauthentication no\n{lines}\n");
+        t.runner.answer(SSHD_UNIX, &["-T"], Output::ok(&text));
+        let done = apply(&mut t.ctx(), Ok(1)).is_ok();
+        let off = t.sys("/etc/ssh/sshd_config.d/00-odd.conf").exists();
+        assert_eq!(done, off, "{lines}: {}", t.output());
+        off
+    }
+
+    #[test]
+    fn a_server_that_still_asks_for_a_password_puts_back_the_config() {
+        assert!(off_with(
+            "kbdinteractiveauthentication no\nchallengeresponseauthentication no"
+        ));
+        assert!(!off_with("kbdinteractiveauthentication yes\nusepam yes"));
+        assert!(!off_with("challengeresponseauthentication yes"));
     }
 
     #[test]
