@@ -383,27 +383,33 @@ fn ssh_is_off(ctx: &Ctx<'_>, cli: &str) -> bool {
     json(ctx, cli, &["debug", "prefs"])["RunSSH"] == false
 }
 
+/// The CLI of this host, after an install when the person wants one. None when
+/// the person does not.
+fn cli_or_install(ctx: &mut Ctx<'_>) -> Result<Option<String>> {
+    if let Some(found) = cli(ctx) {
+        return Ok(Some(found));
+    }
+    if !ctx
+        .ask
+        .yes_no("Tailscale is not installed. Install it now?", true)
+    {
+        return Ok(None);
+    }
+    let installed = install(ctx)?;
+    match installed.or_else(|| cli(ctx)) {
+        Some(found) => Ok(Some(found)),
+        None if ctx.dry_run => Ok(Some("tailscale".into())),
+        None => bail!(
+            "Tailscale is installed, but odd cannot find its CLI. Open a new window and run odd ssh --tailscale again"
+        ),
+    }
+}
+
 /// Joins the tailnet, and prints how to connect.
 pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
-    let cli = match cli(ctx) {
-        Some(c) => c,
-        None => {
-            if !ctx
-                .ask
-                .yes_no("Tailscale is not installed. Install it now?", true)
-            {
-                ctx.say("odd skips Tailscale.");
-                return Ok(());
-            }
-            let installed = install(ctx)?;
-            match installed.or_else(|| cli(ctx)) {
-                Some(c) => c,
-                None if ctx.dry_run => "tailscale".into(),
-                None => bail!(
-                    "Tailscale is installed, but odd cannot find its CLI. Open a new window and run odd ssh --tailscale again"
-                ),
-            }
-        }
+    let Some(cli) = cli_or_install(ctx)? else {
+        ctx.say("odd skips Tailscale.");
+        return Ok(());
     };
     let key = match ctx.env.get("TS_AUTHKEY").filter(|k| !k.is_empty()) {
         Some(k) => Some(k.clone()),
