@@ -15,11 +15,16 @@ use crate::ctx::Ctx;
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Undo {
-    /// Removes the managed block `name` from a file.
+    /// Removes the managed block `name` from a file. The markers say what
+    /// belongs to `odd`, so it works also after the person changed the file.
     RemoveBlock {
         path: PathBuf,
         name: String,
         comment: String,
+        /// True when `odd` made the file. Then undo deletes the file when
+        /// nothing else is in it.
+        #[serde(default)]
+        made: bool,
     },
     /// Puts back the text of a file, or deletes it when `before` is none.
     /// It skips a file that changed again after `odd` wrote it.
@@ -91,16 +96,53 @@ fn path_of(ctx: &Ctx<'_>, oddity: &str) -> PathBuf {
 
 /// The recorded steps of an oddity, oldest first.
 pub fn steps(ctx: &Ctx<'_>, oddity: &str) -> Result<Vec<Undo>> {
-    Ok(load(&path_of(ctx, oddity))?.steps)
+    Ok(load(&path_of(ctx, oddity), oddity)?.steps)
 }
 
-fn load(path: &Path) -> Result<File> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("the state file {} is damaged", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(File::default()),
-        Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
+fn load(path: &Path, oddity: &str) -> Result<File> {
+    let Some(text) = read_text(path)? else {
+        return Ok(File::default());
+    };
+    let mut file: File = serde_json::from_str(&text)
+        .with_context(|| format!("the state file {} is damaged", path.display()))?;
+    file.steps = upgrade(file.steps, oddity);
+    Ok(file)
+}
+
+/// Changes the steps of version 2026.12.1 and older to the present form. For a
+/// block in a file that `odd` made, those versions recorded "delete the file",
+/// and undo then refused each file with one more line in it.
+fn upgrade(old: Vec<Undo>, oddity: &str) -> Vec<Undo> {
+    // Each block has the name of its oddity, but for the one of odd ssh.
+    let block = if oddity == "ssh" { "github" } else { oddity };
+    let is_block = |p: &Path| {
+        old.iter()
+            .any(|s| matches!(s, Undo::RemoveBlock { path, .. } if path == p))
+            || matches!(read_text(p), Ok(Some(text)) if crate::block::contains(&text, block, "#"))
+    };
+    let mut new: Vec<Undo> = Vec::new();
+    for step in &old {
+        match step {
+            Undo::RestoreFile {
+                path, before: None, ..
+            } if is_block(path) => new.push(Undo::RemoveBlock {
+                path: path.clone(),
+                name: block.into(),
+                comment: "#".into(),
+                made: true,
+            }),
+            Undo::RemoveBlock { path, name, .. } if has_block(&new, path, name) => {}
+            _ => new.push(step.clone()),
+        }
     }
+    new
+}
+
+/// True when the steps remove the block `name` from the file already.
+fn has_block(steps: &[Undo], file: &Path, block: &str) -> bool {
+    steps
+        .iter()
+        .any(|s| matches!(s, Undo::RemoveBlock { path, name, .. } if path == file && name == block))
 }
 
 fn save(path: &Path, file: &File) -> Result<()> {
@@ -143,7 +185,7 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
         return Ok(());
     }
     let path = path_of(ctx, oddity);
-    let mut file = load(&path)?;
+    let mut file = load(&path, oddity)?;
     if file.steps.contains(&step) {
         return Ok(());
     }
@@ -195,8 +237,8 @@ fn save_as_person(ctx: &mut Ctx<'_>, path: &Path, file: &File) -> Result<()> {
 }
 
 /// Puts `body` in the managed block `name` of a file, and records how to
-/// revert it: a file that `odd` makes goes away on undo, and in a file of the
-/// person undo removes only the block. Gives true when the file changed.
+/// revert it: undo removes only the block, and deletes a file that `odd` made
+/// when nothing else is in it. Gives true when the file changed.
 pub fn upsert_block(
     ctx: &mut Ctx<'_>,
     oddity: &str,
@@ -205,25 +247,21 @@ pub fn upsert_block(
     body: &str,
     before: &dyn Fn(&str) -> bool,
 ) -> Result<bool> {
-    let text = read_text(path)?.unwrap_or_default();
-    let new = crate::block::upsert_before(&text, name, body, "#", before);
+    let old = read_text(path)?;
+    let text = old.as_deref().unwrap_or_default();
+    let new = crate::block::upsert_before(text, name, body, "#", before);
     if new == text {
         return Ok(false);
     }
-    let step = if path.exists() {
-        Undo::RemoveBlock {
+    if !has_block(&steps(ctx, oddity)?, path, name) {
+        let step = Undo::RemoveBlock {
             path: path.to_owned(),
             name: name.into(),
             comment: "#".into(),
-        }
-    } else {
-        Undo::RestoreFile {
-            path: path.to_owned(),
-            before: None,
-            after_sha256: sha256_hex(new.as_bytes()),
-        }
-    };
-    record(ctx, oddity, step)?;
+            made: old.is_none(),
+        };
+        record(ctx, oddity, step)?;
+    }
     ctx.write_file(path, &new)?;
     Ok(true)
 }
@@ -236,7 +274,7 @@ pub fn undo(
     call: &mut dyn FnMut(&str, &str, &mut Ctx<'_>) -> Result<()>,
 ) -> Result<UndoReport> {
     let path = path_of(ctx, oddity);
-    let file = load(&path)?;
+    let file = load(&path, oddity)?;
     let mut report = UndoReport::default();
     let mut kept = Vec::new();
     for step in file.steps.iter().rev() {
@@ -265,14 +303,19 @@ fn undo_one(
             path,
             name,
             comment,
+            made,
         } => {
             let Some(text) = read_text(path)? else {
                 return Ok(());
             };
-            if crate::block::contains(&text, name, comment) {
-                ctx.write_file(path, &crate::block::remove(&text, name, comment))?;
+            if !crate::block::contains(&text, name, comment) {
+                return Ok(());
             }
-            Ok(())
+            let left = crate::block::remove(&text, name, comment);
+            if *made && left.trim().is_empty() {
+                return ctx.remove_file(path);
+            }
+            ctx.write_file(path, &left)
         }
         Undo::RestoreFile {
             path,
@@ -448,6 +491,7 @@ mod tests {
             path: path.clone(),
             name: "path".into(),
             comment: "#".into(),
+            made: false,
         };
         record(&mut t.ctx(), "x", step).unwrap();
         undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
@@ -621,5 +665,115 @@ mod tests {
         let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         assert!(report.skipped.is_empty(), "{report:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    fn no_file(t: &TestCtx) -> PathBuf {
+        let path = file(t, b"");
+        std::fs::remove_file(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn undo_deletes_a_file_that_odd_made_for_its_blocks() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = no_file(&t);
+        put_block(&mut t, &path, "one").unwrap();
+        put_block(&mut t, &path, "two").unwrap();
+        assert_eq!(steps(&t.ctx(), "x").unwrap().len(), 1);
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty() && !path.exists(), "{report:?}");
+    }
+
+    #[test]
+    fn undo_takes_only_the_block_out_of_a_new_file_that_changed() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = no_file(&t);
+        put_block(&mut t, &path, "one").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap() + "alias a=b\n";
+        std::fs::write(&path, text).unwrap();
+        put_block(&mut t, &path, "two").unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alias a=b\n");
+    }
+
+    #[test]
+    fn undo_keeps_an_empty_file_that_the_person_made() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"");
+        put_block(&mut t, &path, "one").unwrap();
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
+
+    /// The record that version 2026.12.1 wrote after one `add` to a file that
+    /// was not there, and after a second one.
+    fn old_record(t: &TestCtx, oddity: &str, path: &Path, text: &str, adds: usize) {
+        let p = serde_json::to_string(path).unwrap();
+        let sum = sha256_hex(text.as_bytes());
+        let mut steps = vec![format!(
+            r#"{{"kind":"restore-file","path":{p},"before":null,"after_sha256":"{sum}"}}"#
+        )];
+        if adds > 1 {
+            steps.push(format!(
+                r##"{{"kind":"remove-block","path":{p},"name":"{oddity}","comment":"#"}}"##
+            ));
+        }
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        std::fs::write(
+            t.state_dir().join(format!("{oddity}.json")),
+            format!(r#"{{"steps":[{}]}}"#, steps.join(",")),
+        )
+        .unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_old_record_of_a_block_in_a_new_file_works() {
+        for adds in [1, 2] {
+            for mine in ["", "mine\n"] {
+                let mut t = TestCtx::new(Os::Linux);
+                let path = no_file(&t);
+                let first = crate::block::upsert("", "path", "one", "#");
+                old_record(&t, "path", &path, &first, adds);
+                let mut text = first + mine;
+                if adds > 1 {
+                    text = crate::block::upsert(&text, "path", "two", "#");
+                }
+                std::fs::write(&path, text).unwrap();
+                let report = undo(&mut t.ctx(), "path", &mut no_call()).unwrap();
+                assert!(report.skipped.is_empty(), "{adds} {mine:?} {report:?}");
+                let left = std::fs::read_to_string(&path).unwrap_or_default();
+                assert_eq!(left, mine, "{adds}");
+                assert_eq!(path.exists(), !mine.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_change_after_an_old_record_works() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = no_file(&t);
+        old_record(
+            &t,
+            "x",
+            &path,
+            &crate::block::upsert("", "x", "one", "#"),
+            1,
+        );
+        put_block(&mut t, &path, "two").unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty() && !path.exists(), "{report:?}");
+    }
+
+    #[test]
+    fn an_old_record_of_a_whole_new_file_keeps_a_changed_file() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = no_file(&t);
+        old_record(&t, "x", &path, "key one\n", 1);
+        std::fs::write(&path, "key one\nmine\n").unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"key one\nmine\n");
     }
 }
