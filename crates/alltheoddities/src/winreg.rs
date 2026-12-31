@@ -62,6 +62,25 @@ pub fn write(ctx: &mut Ctx<'_>, key: &str, name: &str, kind: &str, data: &str) -
     Ok(())
 }
 
+/// Sets a value, and records how to put back the one before. Undo keeps a value
+/// that the person set later. Use it in place of [`undo_step`] and [`write`].
+pub fn set(
+    ctx: &mut Ctx<'_>,
+    oddity: &str,
+    key: &str,
+    name: &str,
+    kind: &str,
+    data: &str,
+) -> Result<()> {
+    let Undo::Run { program, args } = undo_step(key, name, read(ctx, key, name)?) else {
+        bail!("no undo step for {key} {name}");
+    };
+    let query = ["reg", "query", key, "/v", name];
+    crate::state::change_value(ctx, oddity, &query, (&program, args), &mut |ctx| {
+        write(ctx, key, name, kind, data)
+    })
+}
+
 /// The undo step of a change to a value: put back the type and data
 /// before, or delete a value that did not exist.
 pub fn undo_step(key: &str, name: &str, before: Option<(String, String)>) -> Undo {
@@ -244,5 +263,34 @@ mod tests {
         assert_eq!(undo_a_new_value(no.clone(), yes.clone()), 0);
         assert_eq!(undo_a_new_value(yes.clone(), yes), 1, "it is there");
         assert_eq!(undo_a_new_value(no.clone(), no), 1, "odd cannot tell");
+    }
+
+    fn query(data: &str) -> Output {
+        Output::ok(&format!("\r\nK\r\n    V    REG_SZ    {data}\r\n"))
+    }
+
+    /// Sets the value to "odd". Then it is `later`, and undo runs.
+    fn set_then_undo(later: Output) -> Vec<String> {
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer("reg", &["add"], Output::ok(""));
+        t.runner.answer("reg", &["delete"], Output::ok(""));
+        let get = ["query", "HKCU\\X", "/v", "V"];
+        for _ in 0..2 {
+            t.runner.answer_once("reg", &get, Output::fail(1, "ERROR"));
+        }
+        t.runner.answer("reg", &get, query("odd"));
+        set(&mut t.ctx(), "x", "HKCU\\X", "V", "REG_SZ", "odd").unwrap();
+        t.runner.answer("reg", &get, later);
+        let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
+        crate::state::undo(&mut t.ctx(), "x", &mut call).unwrap();
+        t.runner.calls().into_iter().map(|c| c[1].clone()).collect()
+    }
+
+    #[test]
+    fn undo_of_set_deletes_only_the_value_of_odd() {
+        let delete = "delete".to_owned();
+        assert!(set_then_undo(query("odd")).contains(&delete));
+        assert!(!set_then_undo(query("mine")).contains(&delete));
+        assert!(!set_then_undo(Output::fail(1, "ERROR")).contains(&delete));
     }
 }
