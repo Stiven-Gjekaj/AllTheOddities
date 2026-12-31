@@ -286,6 +286,22 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     save(ctx, &path, &file)
 }
 
+/// Drops the steps that `gone` selects, because the change that they revert is
+/// gone already. In dry-run it drops nothing.
+pub fn forget(ctx: &mut Ctx<'_>, oddity: &str, gone: &dyn Fn(&Undo) -> bool) -> Result<()> {
+    if ctx.dry_run {
+        return Ok(());
+    }
+    let path = path_of(ctx, oddity);
+    let mut file = load(&path, oddity)?;
+    let before = file.steps.len();
+    file.steps.retain(|step| !gone(step));
+    if file.steps.len() == before {
+        return Ok(());
+    }
+    save(ctx, &path, &file)
+}
+
 /// The checksum of the answer of a command that reads a value. An error is an
 /// answer too: a value that does not exist gives one.
 fn answer(ctx: &Ctx<'_>, query: &[String]) -> Result<String> {

@@ -315,6 +315,21 @@ fn stop(ctx: &mut Ctx<'_>, name: &str, program: &str, args: &[&str]) -> Result<(
     Ok(())
 }
 
+/// Drops the undo steps of a command that is gone. The reload of systemd stays
+/// while another command needs it.
+fn forget(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
+    let is_reload = |s: &Undo| matches!(s, Undo::Run { args, .. } if args.last().is_some_and(|a| a == "daemon-reload"));
+    let mine: Vec<Undo> = state::steps(ctx, NAME)?
+        .into_iter()
+        .filter(|s| belongs(s, name, ctx))
+        .collect();
+    state::forget(ctx, NAME, &|s| mine.contains(s))?;
+    if state::steps(ctx, NAME)?.iter().all(is_reload) {
+        state::forget(ctx, NAME, &is_reload)?;
+    }
+    Ok(())
+}
+
 fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     match entry(ctx, name)? {
         Entry::Odd => {}
@@ -327,17 +342,20 @@ fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
             let p = path.to_string_lossy().into_owned();
             stop(ctx, name, "launchctl", &["unload", "-w", &p])?;
             ctx.remove_file(&path)?;
+            forget(ctx, name)?;
         }
         Os::Linux => {
             let unit = unit_name(name);
             let disable = ["--user", "disable", "--now", &unit];
             stop(ctx, name, "systemctl", &disable)?;
             ctx.remove_file(&unit_path(ctx, name))?;
+            forget(ctx, name)?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
         }
         Os::Windows => {
             let value = format!("odd-{name}");
             ok(ctx, "reg", &["delete", RUN_KEY, "/v", &value, "/f"])?;
+            forget(ctx, name)?;
         }
     }
     ctx.done(&format!("{name} no longer starts at login."));
@@ -653,5 +671,27 @@ mod tests {
         assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Done);
         assert!(t.output().contains("until you log out"), "{}", t.output());
         assert!(!unit_path(&t.ctx(), "sync").exists());
+    }
+
+    #[test]
+    fn undo_after_remove_has_only_the_other_commands() {
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let mut t = host(os);
+            odd(&mut t, &["add", "keep", "--", "/bin/keep"]);
+            let one = state::steps(&t.ctx(), NAME).unwrap();
+            odd(&mut t, &ARGS);
+            if os == Os::Windows {
+                run_value(&t, "odd-sync");
+            }
+            assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Done);
+            assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), one);
+            if os == Os::Windows {
+                run_value(&t, "odd-keep");
+            }
+            assert_eq!(odd(&mut t, &["remove", "keep"]), Exit::Done);
+            t.out.clear();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+            assert!(t.output().contains("no recorded change"));
+        }
     }
 }
