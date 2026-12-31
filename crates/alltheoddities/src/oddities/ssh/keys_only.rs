@@ -51,20 +51,8 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
             config.display()
         );
     };
-    // sshd keeps the first value that it reads. So the directory is of use only
-    // when its line comes before each line about passwords and each Match.
-    let mut words = text.lines().map(|l| l.trim().to_lowercase());
-    let includes_dir = words
-        .find(|l| {
-            l.starts_with("match ")
-                || l.starts_with("passwordauthentication")
-                || l.starts_with("kbdinteractiveauthentication")
-                || l.starts_with("challengeresponseauthentication")
-                || (l.starts_with("include") && l.contains("sshd_config.d"))
-        })
-        .is_some_and(|l| l.starts_with("include"));
     let drop_in = ctx.sys_path("/etc/ssh/sshd_config.d/00-odd.conf");
-    let (path, before, new) = if includes_dir && ctx.host.os != Os::Windows {
+    let (path, before, new) = if ctx.host.os != Os::Windows && reads_drop_ins(&text) {
         let before = state::read_text(&drop_in)?;
         let body = format!("# odd ssh: keys only. odd ssh --undo removes this file.\n{BODY}\n");
         (drop_in, before, body)
@@ -92,28 +80,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     crate::session::warn(ctx, "keys-only login");
     ctx.write_file(&path, &new)?;
     if !ctx.dry_run {
-        let check = check_syntax(ctx, sshd).and_then(|o| {
-            if !o.success() {
-                return Ok(o);
-            }
-            // sshd keeps the first value that it reads. Another file, such as
-            // 50-cloud-init.conf of Ubuntu, can turn passwords on first. Ask
-            // sshd for the value that it uses.
-            let effective = match person(ctx) {
-                // With a name, sshd also reads the Match blocks. On Windows it
-                // cannot look up the groups of a person here.
-                Some(name) if ctx.host.os != Os::Windows => {
-                    let spec = format!("user={name},host=localhost,addr=127.0.0.1");
-                    ctx.query(sshd, &["-T", "-C", &spec])?
-                }
-                _ => ctx.query(sshd, &["-T"])?,
-            };
-            let why = match still_on(&effective.stdout) {
-                Some(line) => Some(format!("another file wins: sshd still says {line}")),
-                None => refuses_keys(ctx, &effective.stdout, &new),
-            };
-            Ok(why.map_or(effective, |why| Output::fail(1, &why)))
-        });
+        let check = check_config(ctx, sshd, &new);
         let good = check.as_ref().is_ok_and(|o| o.success());
         if !good {
             match &before {
@@ -141,6 +108,48 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     ctx.done("The SSH server accepts keys only.");
     ctx.done("Test a key login from a second window before you close this one.");
     Ok(())
+}
+
+/// True when the config reads the directory of the drop-in files first. sshd
+/// keeps the first value that it reads. So the directory is of use only when
+/// its line comes before each line about passwords and each Match.
+fn reads_drop_ins(config: &str) -> bool {
+    let mut lines = config.lines().map(|l| l.trim().to_lowercase());
+    lines
+        .find(|l| {
+            l.starts_with("match ")
+                || l.starts_with("passwordauthentication")
+                || l.starts_with("kbdinteractiveauthentication")
+                || l.starts_with("challengeresponseauthentication")
+                || (l.starts_with("include") && l.contains("sshd_config.d"))
+        })
+        .is_some_and(|l| l.starts_with("include"))
+}
+
+/// Checks the config `new` that `odd` wrote: its syntax, that no password
+/// counts, and that the server takes the keys.
+fn check_config(ctx: &mut Ctx<'_>, sshd: &str, new: &str) -> Result<Output> {
+    let syntax = check_syntax(ctx, sshd)?;
+    if !syntax.success() {
+        return Ok(syntax);
+    }
+    // sshd keeps the first value that it reads. Another file, such as
+    // 50-cloud-init.conf of Ubuntu, can turn passwords on first. Ask sshd for
+    // the value that it uses.
+    let effective = match person(ctx) {
+        // With a name, sshd also reads the Match blocks. On Windows it cannot
+        // look up the groups of a person here.
+        Some(name) if ctx.host.os != Os::Windows => {
+            let spec = format!("user={name},host=localhost,addr=127.0.0.1");
+            ctx.query(sshd, &["-T", "-C", &spec])?
+        }
+        _ => ctx.query(sshd, &["-T"])?,
+    };
+    let why = match still_on(&effective.stdout) {
+        Some(line) => Some(format!("another file wins: sshd still says {line}")),
+        None => refuses_keys(ctx, &effective.stdout, new),
+    };
+    Ok(why.map_or(effective, |why| Output::fail(1, &why)))
 }
 
 /// The value of a setting in the text of `sshd -T`.
