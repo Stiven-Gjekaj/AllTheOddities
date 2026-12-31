@@ -163,6 +163,9 @@ impl Oddity for Tweaks {
                     ),
             )
     }
+    fn undo_call(&self, _action: &str, _arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        restart_finder(ctx)
+    }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("apply", a)) => {
@@ -316,6 +319,12 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
     Ok(())
 }
 
+/// Finder reads its settings when it starts. `killall` fails when Finder does
+/// not run, and then there is nothing to do.
+fn restart_finder(ctx: &mut Ctx<'_>) -> Result<()> {
+    ctx.change("killall", &["Finder"]).map(|_| ())
+}
+
 fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
     let os = ctx.host.os;
     for name in only {
@@ -354,19 +363,26 @@ fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
         ctx.say("Each tweak is on already.");
         return Ok(Exit::Done);
     }
+    let finder = os == Os::MacOs && todo.iter().any(|t| t.name == "hidden-files");
+    if finder {
+        // The first record is the last step of undo.
+        let step = Undo::Call {
+            action: "restart".into(),
+            arg: "Finder".into(),
+        };
+        state::record(ctx, NAME, step)?;
+    }
     for t in &todo {
         for s in t.settings {
             set(ctx, s)?;
         }
         ctx.done(&format!("{} is on.", t.name));
     }
-    if os == Os::MacOs {
-        if todo.iter().any(|t| t.name == "hidden-files") {
-            let _ = ctx.change("killall", &["Finder"]);
-        }
-        if todo.iter().any(|t| t.name == "key-repeat") {
-            ctx.done("Key repeat changes at the next login.");
-        }
+    if finder {
+        restart_finder(ctx)?;
+    }
+    if todo.iter().any(|t| t.name == "key-repeat") {
+        ctx.done("Key repeat changes at the next login.");
     }
     Ok(Exit::Done)
 }
@@ -680,5 +696,21 @@ mod tests {
         t.runner.answer("defaults", &repeat, Output::ok("4\n"));
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
         assert!(!t.runner.calls().iter().any(|c| c.last().unwrap() == "6"));
+    }
+
+    #[test]
+    fn undo_restarts_finder_last() {
+        let mut t = macos();
+        odd(&mut t, &["apply", "--only", "hidden-files"]);
+        t.runner
+            .answer("killall", &[], Output::fail(1, "No matching processes"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = t.runner.calls();
+        let changes: Vec<&str> = calls
+            .iter()
+            .filter(|c| c[1] != "read")
+            .map(|c| c[0].as_str())
+            .collect();
+        assert_eq!(changes, ["defaults", "killall", "defaults", "killall"]);
     }
 }
