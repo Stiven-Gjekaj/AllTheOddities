@@ -232,13 +232,7 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
                 );
             }
             let route = ctx.query("ip", &["route", "show", "default"])?;
-            let dev = route
-                .stdout
-                .split_whitespace()
-                .skip_while(|w| *w != "dev")
-                .nth(1)
-                .map(str::to_owned);
-            let Some(dev) = dev else {
+            let Some(dev) = route_device(&route.stdout) else {
                 bail!("this host has no default route, so odd cannot find the network in use");
             };
             let active = ctx.query(
@@ -322,6 +316,12 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             })
         }
     }
+}
+
+/// The interface in the answer of `ip route show default`.
+pub(super) fn route_device(route: &str) -> Option<String> {
+    let mut words = route.split_whitespace().skip_while(|w| *w != "dev");
+    words.nth(1).map(str::to_owned)
 }
 
 /// The service of a device, in the answer of `-listnetworkserviceorder`. The
