@@ -1,8 +1,9 @@
 //! The record of the changes that an oddity made, so `--undo` can revert them.
 //!
-//! Each oddity has one file in the state directory. It holds no secret.
+//! Each oddity has one file in the state directory. It can hold the old text
+//! of a file and the old value of a setting, so only the person can read it.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -157,10 +158,14 @@ fn save(ctx: &mut Ctx<'_>, path: &Path, file: &File) -> Result<()> {
         };
     }
     if let Some(dir) = path.parent() {
-        ctx.make_dir(dir)?;
+        ctx.make_private_dir(dir)?;
     }
     let new = path.with_extension("json.new");
-    let done = std::fs::write(&new, serde_json::to_string_pretty(file)?)
+    let text = serde_json::to_string_pretty(file)?;
+    // A file that a stopped run left can have another mode.
+    let _ = std::fs::remove_file(&new);
+    let done = crate::ctx::open_new(&new, true)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
         .and_then(|()| std::fs::rename(&new, path));
     if done.is_err() {
         let _ = std::fs::remove_file(&new);
@@ -831,5 +836,20 @@ mod tests {
             t.runner.calls().pop().unwrap(),
             ["chown", "-R", "you", &path]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_person_can_read_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = TestCtx::new(Os::Linux);
+        let dir = t.state_dir();
+        let path = dir.join("x.json");
+        // The folder and the file of an older version were open to all.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"steps":[]}"#).unwrap();
+        record(&mut t.ctx(), "x", run("a", "1")).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&path)), (0o700, 0o600));
     }
 }

@@ -54,11 +54,12 @@ fn make_parent(path: &Path) -> Result<()> {
 /// put a new file in its place: so a link, the owner, the mode and the label
 /// of SELinux stay. It writes only from the first byte that changes, and puts
 /// the old bytes back when the write fails, for example on a full disk.
-fn put(path: &Path, new: &[u8]) -> std::io::Result<()> {
+/// With `private`, only the person can read the file, from the first byte.
+fn put(path: &Path, new: &[u8], private: bool) -> std::io::Result<()> {
     let old = match std::fs::read(path) {
         Ok(old) => old,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let done = std::fs::write(path, new);
+            let done = open_new(path, private).and_then(|mut f| f.write_all(new));
             if done.is_err() {
                 let _ = std::fs::remove_file(path);
             }
@@ -66,6 +67,9 @@ fn put(path: &Path, new: &[u8]) -> std::io::Result<()> {
         }
         Err(e) => return Err(e),
     };
+    if private {
+        only_for_the_person(path, 0o600)?;
+    }
     let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
     let done = overwrite(&mut file, same, new);
@@ -74,6 +78,32 @@ fn put(path: &Path, new: &[u8]) -> std::io::Result<()> {
         let _ = file.set_len(old.len() as u64);
     }
     done
+}
+
+/// Makes a file. With `private`, it has the mode 600 from the start.
+pub(crate) fn open_new(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    // On Windows, the home directory is private to the person.
+    let _ = private;
+    options.open(path)
+}
+
+/// Sets the mode of a file or a folder that other users can reach.
+fn only_for_the_person(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.metadata()?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    let _ = (path, mode);
+    Ok(())
 }
 
 /// Writes `bytes` over the file, from the byte `start` to its end.
@@ -175,16 +205,52 @@ impl Ctx<'_> {
         })
     }
 
+    /// Makes a directory that no other user can enter, and its parents. Only
+    /// the last directory gets the mode 700. A directory that exists gets it
+    /// too, so use this only for a directory that belongs to `odd`.
+    pub fn make_private_dir(&mut self, path: &Path) -> Result<()> {
+        if self.dry_run {
+            return self.make_dir(path);
+        }
+        self.make(path, || {
+            make_parent(path)?;
+            #[cfg(unix)]
+            let dir = {
+                let mut dir = std::fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+                dir
+            };
+            #[cfg(not(unix))]
+            let dir = std::fs::DirBuilder::new();
+            match dir.create(path) {
+                Err(_) if path.is_dir() => only_for_the_person(path, 0o700),
+                done => done,
+            }
+            .with_context(|| format!("could not make {}", path.display()))
+        })
+    }
+
     /// Writes a whole file, and makes its directories. When the write fails,
     /// the file keeps its old text. In dry-run it prints the path.
     pub fn write_file(&mut self, path: &Path, text: &str) -> Result<()> {
+        self.write(path, text, false)
+    }
+
+    /// Writes a whole file as [`Ctx::write_file`] does, for a text that no
+    /// other user can read, such as a key. A new file has the mode 600 from
+    /// the start, and an old file gets it before the text.
+    pub fn write_private(&mut self, path: &Path, text: &str) -> Result<()> {
+        self.write(path, text, true)
+    }
+
+    fn write(&mut self, path: &Path, text: &str, private: bool) -> Result<()> {
         if self.dry_run {
             self.say(&format!("would write: {}", path.display()));
             return Ok(());
         }
         self.make(path, || {
             make_parent(path)?;
-            put(path, text.as_bytes())
+            put(path, text.as_bytes(), private)
                 .with_context(|| format!("could not write {}", path.display()))
         })
     }
@@ -504,5 +570,50 @@ mod tests {
         let path = t.home().join("f");
         t.ctx().write_file(&path, "a").unwrap();
         assert!(t.output().contains("invalid user"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata().unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_makes_a_file_for_the_person_only() {
+        let mut t = TestCtx::new(Os::Linux);
+        let (new, old) = (t.home().join("d/new"), t.home().join("old"));
+        t.ctx().write_file(&old, "a").unwrap();
+        assert_ne!(mode(&old), 0o600);
+        for path in [&new, &old] {
+            t.ctx().write_private(path, "b").unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "b");
+            assert_eq!(mode(path), 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_private_dir_makes_a_folder_for_the_person_only() {
+        let mut t = TestCtx::new(Os::Linux);
+        let (new, old) = (t.home().join("a/new"), t.home().join("old"));
+        t.ctx().make_dir(&old).unwrap();
+        for path in [&new, &old] {
+            t.ctx().make_private_dir(path).unwrap();
+            assert_eq!(mode(path), 0o700);
+        }
+        assert_ne!(mode(&t.home().join("a")), 0o700, "only the last folder");
+    }
+
+    #[test]
+    fn dry_run_makes_no_private_file_and_no_private_folder() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.dry_run = true;
+        let path = t.home().join("x");
+        t.ctx().write_private(&path, "b").unwrap();
+        t.ctx().make_private_dir(&path).unwrap();
+        assert!(!path.exists());
+        assert!(t.output().contains("would write"), "{}", t.output());
+        assert!(t.output().contains("would make"), "{}", t.output());
     }
 }
