@@ -286,6 +286,19 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     save(ctx, &path, &file)
 }
 
+/// Takes the steps out of the record that `gone` names: the change of such a
+/// step is reverted already, or it failed. In dry-run it changes nothing.
+pub fn forget(ctx: &mut Ctx<'_>, oddity: &str, gone: &dyn Fn(&Undo) -> bool) -> Result<()> {
+    let path = path_of(ctx, oddity);
+    let mut file = load(&path, oddity)?;
+    let before = file.steps.len();
+    file.steps.retain(|s| !gone(s));
+    if ctx.dry_run || file.steps.len() == before {
+        return Ok(());
+    }
+    save(ctx, &path, &file)
+}
+
 /// The checksum of the answer of a command that reads a value. An error is an
 /// answer too: a value that does not exist gives one.
 fn answer(ctx: &Ctx<'_>, query: &[String]) -> Result<String> {
@@ -541,6 +554,20 @@ mod tests {
         record(&mut t.ctx(), "x", run("a", "1")).unwrap();
         record(&mut t.ctx(), "x", run("a", "1")).unwrap();
         assert_eq!(steps(&t.ctx(), "x").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forget_takes_out_only_the_named_steps() {
+        let mut t = TestCtx::new(Os::Linux);
+        record(&mut t.ctx(), "x", run("a", "1")).unwrap();
+        record(&mut t.ctx(), "x", run("a", "2")).unwrap();
+        t.dry_run = true;
+        forget(&mut t.ctx(), "x", &|_| true).unwrap();
+        t.dry_run = false;
+        forget(&mut t.ctx(), "x", &|s| *s == run("a", "1")).unwrap();
+        assert_eq!(steps(&t.ctx(), "x").unwrap(), [run("a", "2")]);
+        forget(&mut t.ctx(), "x", &|_| true).unwrap();
+        assert!(!t.state_dir().join("x.json").exists());
     }
 
     #[test]
