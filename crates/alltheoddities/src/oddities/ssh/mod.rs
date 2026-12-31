@@ -427,6 +427,8 @@ mod tests {
             .answer("systemctl", &["cat", "ssh"], Output::ok("[Unit]\n"));
         t.runner
             .answer("systemctl", &["is-active"], Output::fail(3, "inactive"));
+        t.runner
+            .answer("systemctl", &["is-enabled"], Output::fail(1, "disabled"));
         t.runner.answer("systemctl", &["enable"], Output::ok(""));
         t.runner.answer("systemctl", &["restart"], Output::ok(""));
         for p in [

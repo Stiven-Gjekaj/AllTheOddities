@@ -125,7 +125,14 @@ fn linux(ctx: &mut Ctx<'_>) -> Result<()> {
         ctx.say(&format!("The SSH server ({unit}) runs already."));
         return Ok(());
     }
-    undo_run(ctx, "systemctl", &["disable", "--now", unit])?;
+    let at_boot = ctx
+        .query("systemctl", &["is-enabled", unit])
+        .is_ok_and(|o| o.success());
+    if at_boot {
+        undo_run(ctx, "systemctl", &["stop", unit])?;
+    } else {
+        undo_run(ctx, "systemctl", &["disable", "--now", unit])?;
+    }
     run_ok(ctx, "systemctl", &["enable", "--now", unit])?;
     ctx.say(&format!(
         "The SSH server ({unit}) runs, and starts with the computer."
@@ -140,6 +147,15 @@ fn service_binary(qc: &str) -> Option<&str> {
         .and_then(|rest| rest.split_once(':'))
         .map(|(_, path)| path.trim().trim_matches('"'))
         .filter(|path| !path.is_empty())
+}
+
+/// The number of `START_TYPE` in the text of `sc qc`: 2 starts with Windows, 3
+/// starts by hand, and 4 is off.
+fn start_type(qc: &str) -> Option<char> {
+    let line = qc
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("START_TYPE"))?;
+    line.split_once(':')?.1.trim().chars().next()
 }
 
 /// The program of the sshd service of Windows, if the service is there.
@@ -211,11 +227,21 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
     if running {
         ctx.say("The SSH server runs already.");
     } else {
-        // Undo runs newest first: it stops the service, then sets it back to
-        // start by hand, as Windows installs it.
-        undo_run(ctx, "sc", &["config", "sshd", "start=", "demand"])?;
+        // Undo runs newest first: it stops the service, then sets back how it
+        // starts. Windows installs it to start by hand.
+        let qc = ctx.query("sc", &["qc", "sshd"]);
+        let before = match qc.as_ref().ok().and_then(|o| start_type(&o.stdout)) {
+            Some('2') => None,
+            Some('4') => Some("disabled"),
+            _ => Some("demand"),
+        };
+        if let Some(before) = before {
+            undo_run(ctx, "sc", &["config", "sshd", "start=", before])?;
+        }
         undo_run(ctx, "sc", &["stop", "sshd"])?;
-        run_ok(ctx, "sc", &["config", "sshd", "start=", "auto"])?;
+        if before.is_some() {
+            run_ok(ctx, "sc", &["config", "sshd", "start=", "auto"])?;
+        }
         run_ok(ctx, "sc", &["start", "sshd"])?;
         ctx.say("The SSH server runs, and starts with Windows.");
     }
@@ -354,6 +380,8 @@ mod tests {
         );
         t.runner
             .answer("systemctl", &["is-active"], Output::fail(3, "inactive"));
+        t.runner
+            .answer("systemctl", &["is-enabled"], Output::fail(1, "disabled"));
         t.runner.answer("systemctl", &["enable"], Output::ok(""));
         for p in ["apt-get", "dnf", "pacman", "zypper"] {
             t.runner.answer(p, &[], Output::ok(""));
@@ -397,6 +425,51 @@ mod tests {
         enable(&mut t.ctx()).unwrap();
         assert!(ran(&t, &["systemctl", "enable", "--now", "sshd"]));
         assert!(!ran(&t, &["dnf"]), "the server is there, so no install");
+    }
+
+    #[test]
+    fn linux_undo_keeps_a_start_at_boot_that_was_on() {
+        for (enabled, want) in [
+            (Output::ok("enabled\n"), &["stop", "ssh"][..]),
+            (Output::fail(1, "disabled"), &["disable", "--now", "ssh"]),
+        ] {
+            let mut t = linux("ubuntu");
+            t.runner
+                .answer("systemctl", &["cat", "ssh"], Output::ok("[Unit]\n"));
+            t.runner.answer("systemctl", &["is-enabled"], enabled);
+            enable(&mut t.ctx()).unwrap();
+            assert_eq!(undo_steps(&mut t), [undo_of("systemctl", want)]);
+        }
+    }
+
+    fn undo_of(program: &str, args: &[&str]) -> Undo {
+        Undo::Run {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn windows_undo_gives_back_the_start_type() {
+        for (kind, want) in [
+            ("2   AUTO_START", None),
+            ("2   AUTO_START  (DELAYED)", None),
+            ("3   DEMAND_START", Some("demand")),
+            ("4   DISABLED", Some("disabled")),
+        ] {
+            let mut t = windows();
+            let qc = format!("        START_TYPE         : {kind}\r\n");
+            t.runner.answer("sc", &["qc", "sshd"], Output::ok(&qc));
+            enable(&mut t.ctx()).unwrap();
+            let config = ran(&t, &["sc", "config"]);
+            assert_eq!(config, want.is_some(), "{kind}");
+            let steps = undo_steps(&mut t);
+            assert!(steps.contains(&undo_of("sc", &["stop", "sshd"])));
+            for start in ["demand", "disabled", "auto"] {
+                let step = undo_of("sc", &["config", "sshd", "start=", start]);
+                assert_eq!(steps.contains(&step), want == Some(start), "{kind}");
+            }
+        }
     }
 
     #[test]
