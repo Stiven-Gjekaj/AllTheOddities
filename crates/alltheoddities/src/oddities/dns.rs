@@ -135,20 +135,17 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             }) else {
                 bail!("this Mac has no default route, so odd cannot find the network in use");
             };
-            let ports = ctx.query("networksetup", &["-listallhardwareports"])?;
-            let mut service = None;
-            let mut last = None;
-            for line in ports.stdout.lines() {
-                if let Some(p) = line.strip_prefix("Hardware Port: ") {
-                    last = Some(p.trim().to_owned());
-                } else if line.strip_prefix("Device: ").map(str::trim) == Some(dev.as_str()) {
-                    service = last.clone();
-                }
-            }
-            let Some(service) = service else {
+            let order = ctx.query("networksetup", &["-listnetworkserviceorder"])?;
+            let Some(service) = service_of(&order.stdout, &dev) else {
                 bail!("odd cannot find the network service of {dev}");
             };
             let now = ctx.query("networksetup", &["-getdnsservers", &service])?;
+            if !now.success() {
+                bail!(
+                    "odd could not read the servers of {service}: {}",
+                    now.reason()
+                );
+            }
             let servers = now
                 .stdout
                 .lines()
@@ -234,6 +231,24 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             })
         }
     }
+}
+
+/// The service of a device, in the answer of `-listnetworkserviceorder`. The
+/// person can give a service another name than its hardware port.
+fn service_of(order: &str, dev: &str) -> Option<String> {
+    let end = format!(", Device: {dev})");
+    let mut service = None;
+    for line in order.lines().map(str::trim) {
+        if line.starts_with("(Hardware Port: ") {
+            if line.ends_with(&end) {
+                return service;
+            }
+        } else {
+            // A line such as `(1) Wi-Fi`, or `(*) Wi-Fi` for one that is off.
+            service = line.split_once(") ").map(|(_, name)| name.to_owned());
+        }
+    }
+    None
 }
 
 /// The host command that sets `list`, or DHCP when it is empty.
@@ -342,7 +357,7 @@ mod tests {
         assert!(t.runner.calls().is_empty());
     }
 
-    const PORTS: &str = "\nHardware Port: Ethernet\nDevice: en1\nEthernet Address: x\n\nHardware Port: Wi-Fi\nDevice: en0\nEthernet Address: y\n";
+    const SERVICES: &str = "An asterisk (*) denotes that a network service is disabled.\n(1) Ethernet\n(Hardware Port: Ethernet, Device: en1)\n\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n(*) Office (2) Cable\n(Hardware Port: USB LAN, Device: en7)\n";
 
     fn macos(before: &str) -> TestCtx {
         let t = TestCtx::new(Os::MacOs);
@@ -353,8 +368,8 @@ mod tests {
         );
         t.runner.answer(
             "networksetup",
-            &["-listallhardwareports"],
-            Output::ok(PORTS),
+            &["-listnetworkserviceorder"],
+            Output::ok(SERVICES),
         );
         t.runner
             .answer("networksetup", &["-getdnsservers"], Output::ok(before));
@@ -374,6 +389,22 @@ mod tests {
             .find(|c| c[1] == "-setdnsservers")
             .unwrap();
         assert_eq!(set[2..], ["Wi-Fi", "1.1.1.1", "1.0.0.1"]);
+    }
+
+    #[test]
+    fn macos_finds_a_service_with_another_name() {
+        assert_eq!(service_of(SERVICES, "en7").unwrap(), "Office (2) Cable");
+        assert_eq!(service_of(SERVICES, "en0").unwrap(), "Wi-Fi");
+        assert_eq!(service_of(SERVICES, "utun3"), None);
+    }
+
+    #[test]
+    fn macos_that_does_not_give_the_servers_is_an_error() {
+        let mut t = macos("");
+        let why = Output::fail(4, "Wi-Fi is not a recognized network service.");
+        t.runner.answer("networksetup", &["-getdnsservers"], why);
+        assert_eq!(odd(&mut t, &["show"]), Exit::Failed);
+        assert!(!t.output().contains("DHCP"), "{}", t.output());
     }
 
     #[test]
