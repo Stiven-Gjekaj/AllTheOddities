@@ -32,6 +32,11 @@ impl Oddity for Env {
                 .arg(Arg::new("name").required(true))
                 .arg(Arg::new("value").required(true).allow_hyphen_values(true)),
         )
+        .subcommand(
+            Command::new("unset")
+                .about("Take out a variable that odd set, and put back the value before")
+                .arg(Arg::new("name").required(true)),
+        )
         .subcommand(Command::new("list").about("List the variables that odd set"))
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
@@ -48,12 +53,17 @@ impl Oddity for Env {
                 set(ctx, &name, &value)?;
                 Ok(Exit::Done)
             }
+            Some(("unset", a)) => {
+                let name = a.get_one::<String>("name").cloned().unwrap_or_default();
+                unset(ctx, &name)?;
+                Ok(Exit::Done)
+            }
             Some(("list", _)) => {
                 list(ctx)?;
                 Ok(Exit::Done)
             }
             _ => {
-                ctx.say("Give a command: odd env set <NAME> <value>, or odd env list.");
+                ctx.say("Give a command: odd env set <NAME> <value>, odd env unset <NAME>, or odd env list.");
                 Ok(Exit::Usage)
             }
         }
@@ -183,6 +193,34 @@ fn name_of_step(step: &Undo) -> Option<String> {
         // fish -c "set -Ux <name> <value>"
         _ => args.get(1)?.split_whitespace().nth(2).map(str::to_owned),
     }
+}
+
+/// Takes out one variable that `odd` set, and keeps the others.
+fn unset(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
+    let windows = ctx.host.os == Os::Windows;
+    let same = |n: &str| n == name || (windows && n.eq_ignore_ascii_case(name));
+    // Windows and fish have steps for each variable.
+    let mut call = |_: &str, _: &str, _: &mut Ctx<'_>| Ok(());
+    let steps = state::undo_some(ctx, NAME, &mut call, &|s: &Undo| {
+        name_of_step(s).is_some_and(|n| same(&n))
+    })?;
+    if windows && steps > 0 && !ctx.dry_run {
+        crate::winreg::broadcast_change();
+    }
+    let lines = !windows
+        && crate::profile::edit_blocks(ctx, NAME, &|body: &str| {
+            let mut all = statements(body);
+            all.retain(|s| name_of(s) != Some(name));
+            all.join("\n")
+        })?;
+    if steps == 0 && !lines {
+        ctx.say(&format!("odd did not set {name}, so it changes nothing."));
+    } else {
+        ctx.done(&format!(
+            "odd took its value of {name} out. A new shell or window has the value before, if there was one."
+        ));
+    }
+    Ok(())
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -490,6 +528,55 @@ mod tests {
         state::record(&mut t.ctx(), NAME, step).unwrap();
         odd(&mut t, &["list"]);
         assert_eq!(t.output(), "PAGER\n");
+    }
+
+    #[test]
+    fn unset_takes_out_one_variable_and_then_the_block() {
+        let mut t = unix();
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(t.home().join(".profile"), "export A=mine\n").unwrap();
+        odd(&mut t, &["set", "A", "1"]);
+        odd(&mut t, &["set", "AB", "2"]);
+        odd(&mut t, &["unset", "A", "--dry-run"]);
+        assert!(profile(&t).contains("export A='1'"));
+        assert_eq!(odd(&mut t, &["unset", "A"]), Exit::Done);
+        let text = profile(&t);
+        assert_eq!(
+            crate::block::body(&text, NAME, "#").unwrap(),
+            "export AB='2'"
+        );
+        odd(&mut t, &["unset", "AB"]);
+        assert_eq!(profile(&t), "export A=mine\n");
+        t.out.clear();
+        assert_eq!(odd(&mut t, &["unset", "A"]), Exit::Done);
+        assert!(t.output().contains("did not set A"), "{}", t.output());
+    }
+
+    #[test]
+    fn windows_unset_puts_back_the_value_before() {
+        let mut t = windows(Some("vim"));
+        windows_set(&mut t, Some("vim"), "nvim");
+        assert_eq!(odd(&mut t, &["unset", "editor"]), Exit::Done);
+        assert_eq!(calls(&t, "add").last().unwrap()[8], "vim");
+        assert!(state::steps(&t.ctx(), NAME).unwrap().is_empty());
+    }
+
+    #[test]
+    fn windows_unset_keeps_a_value_that_the_person_set_later() {
+        let mut t = windows(None);
+        windows_set(&mut t, None, "nvim");
+        editor(&t, Some("code"));
+        assert_eq!(odd(&mut t, &["unset", "EDITOR"]), Exit::Failed);
+        assert!(calls(&t, "delete").is_empty());
+    }
+
+    #[test]
+    fn fish_unset_puts_back_the_value_before() {
+        let old = "set -Ux EDITOR vim";
+        let mut t = fish(old);
+        fish_set(&mut t, old);
+        assert_eq!(odd(&mut t, &["unset", "EDITOR"]), Exit::Done);
+        assert_eq!(*t.runner.calls().last().unwrap(), ["fish", "-c", old]);
     }
 
     #[test]
