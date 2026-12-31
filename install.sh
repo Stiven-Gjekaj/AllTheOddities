@@ -77,6 +77,10 @@ fi
 
 dir=$HOME/.local/bin
 mkdir -p "$dir"
+if [ -d "$dir/odd" ]; then
+    echo "$dir/odd is a folder. Move it, and run the installer again." >&2
+    exit 1
+fi
 # Try the new odd before it takes the place of the old one. It is in the same
 # folder, because /tmp can refuse to run a program, and because mv is then one
 # step that cannot stop in the middle.

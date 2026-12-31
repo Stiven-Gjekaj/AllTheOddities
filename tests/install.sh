@@ -58,6 +58,12 @@ echo "$out" | grep -q "does not run on this computer" || fail "no message for a 
 [ "$(cat "$home/.local/bin/odd")" = old ] || fail "a broken odd replaced the old one"
 [ "$(ls -A "$home/.local/bin")" = odd ] || fail "a broken odd stays: $(ls -A "$home/.local/bin")"
 
+# a_folder_with_the_name_odd_stops_the_install
+home="$work/home5"; mkdir -p "$home/.local/bin/odd"
+if out=$(HOME="$home" sh "$root/install.sh" 2>&1); then fail "a folder named odd exited 0"; fi
+echo "$out" | grep -q "is a folder" || fail "no message for a folder named odd: $out"
+[ -z "$(ls -A "$home/.local/bin/odd")" ] || fail "odd went into the folder"
+
 # a_bad_checksum_installs_nothing
 # Change the first digit to another digit. A fixed 0 fails one time in 16,
 # when the real checksum starts with 0.
