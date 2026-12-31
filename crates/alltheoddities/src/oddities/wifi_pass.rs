@@ -45,7 +45,13 @@ impl Oddity for WifiPass {
                 ),
             },
         };
-        let password = password(ctx, &ssid)?;
+        let (ssid, password) = match ctx.host.os {
+            Os::Linux => linux(ctx, &ssid)?,
+            _ => {
+                let password = password(ctx, &ssid)?;
+                (ssid, password)
+            }
+        };
         ctx.say(&format!("Network:  {ssid}"));
         ctx.say(&format!(
             "Password: {}",
@@ -146,41 +152,7 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
                 "-w",
             ],
         )?,
-        Os::Linux => {
-            let out = ctx.query(
-                "nmcli",
-                &[
-                    "-s",
-                    "-t",
-                    // Else nmcli puts a backslash before each `:` and `\`.
-                    "-e",
-                    "no",
-                    "-f",
-                    "802-11-wireless,802-11-wireless-security",
-                    "connection",
-                    "show",
-                    ssid,
-                ],
-            )?;
-            if !out.success() {
-                bail!("could not read the password of {ssid}: {}", out.reason());
-            }
-            let value = |key: &str| nmcli_value(&out.stdout, key);
-            if value("802-11-wireless.ssid").is_none() {
-                bail!("{ssid} is not a Wi-Fi network");
-            }
-            // An open network has no security part at all.
-            return match value("802-11-wireless-security.key-mgmt") {
-                None => Ok(None),
-                Some(kind) => match value("802-11-wireless-security.psk") {
-                    Some(p) => Ok(Some(p)),
-                    None => bail!(
-                        "{ssid} has the security {kind}, and NetworkManager gave no password. Reading it can need sudo"
-                    ),
-                },
-            };
-        }
-        Os::Windows => {
+        _ => {
             let name = format!("name={ssid}");
             let out = ctx.query("netsh", &["wlan", "show", "profile", &name, "key=clear"])?;
             if !out.success() {
@@ -209,6 +181,71 @@ fn password(ctx: &Ctx<'_>, ssid: &str) -> Result<Option<String>> {
         bail!("the keychain has an empty password for {ssid}");
     }
     Ok(Some(p))
+}
+
+/// The settings of a connection of NetworkManager, with its password when
+/// `secrets` is true. None when there is no such connection.
+fn connection(ctx: &Ctx<'_>, name: &str, secrets: bool) -> Result<Option<String>> {
+    let show = [
+        "-s",
+        "-t",
+        // Else nmcli puts a backslash before each `:` and `\`.
+        "-e",
+        "no",
+        "-f",
+        "802-11-wireless,802-11-wireless-security",
+        "connection",
+        "show",
+        name,
+    ];
+    let out = ctx.query("nmcli", &show[usize::from(!secrets)..])?;
+    match out.status {
+        0 => Ok(Some(out.stdout)),
+        // The connection does not exist.
+        10 => Ok(None),
+        _ => bail!("could not read the password of {name}: {}", out.reason()),
+    }
+}
+
+/// The name and the password of a saved network. The name of a connection is
+/// often the name of its network, but netplan, for example, gives another one.
+fn linux(ctx: &Ctx<'_>, name: &str) -> Result<(String, Option<String>)> {
+    const SSID: &str = "802-11-wireless.ssid";
+    let named = connection(ctx, name, true)?;
+    let ssid = named.as_deref().and_then(|text| nmcli_value(text, SSID));
+    let found = if ssid.as_deref() == Some(name) {
+        named
+    } else {
+        let all = ["-t", "-e", "no", "-f", "UUID,TYPE", "connection", "show"];
+        let all = ctx.query("nmcli", &all)?.stdout;
+        let mut other = None;
+        for id in all
+            .lines()
+            .filter_map(|l| l.strip_suffix(":802-11-wireless"))
+        {
+            let text = connection(ctx, id, false)?.unwrap_or_default();
+            if nmcli_value(&text, SSID).as_deref() == Some(name) {
+                other = connection(ctx, id, true)?;
+                break;
+            }
+        }
+        // Else the person gave the name of a connection.
+        other.or(named.filter(|_| ssid.is_some()))
+    };
+    let Some(text) = found else {
+        bail!("NetworkManager has no saved Wi-Fi network named {name}");
+    };
+    let ssid = nmcli_value(&text, SSID).unwrap_or_else(|| name.to_owned());
+    // An open network has no security part at all.
+    let Some(kind) = nmcli_value(&text, "802-11-wireless-security.key-mgmt") else {
+        return Ok((ssid, None));
+    };
+    match nmcli_value(&text, "802-11-wireless-security.psk") {
+        Some(p) => Ok((ssid, Some(p))),
+        None => bail!(
+            "{ssid} has the security {kind}, and NetworkManager gave no password. Reading it can need sudo"
+        ),
+    }
 }
 
 /// The value of a line `<key>:<value>` of `nmcli -t`. None when it is empty.
@@ -401,6 +438,74 @@ mod tests {
                 t.output()
             );
         }
+    }
+
+    /// A Linux with one Wi-Fi connection that netplan made for `Home`.
+    fn netplan() -> TestCtx {
+        let t = TestCtx::new(Os::Linux);
+        t.runner.answer("nmcli", &["-s"], saved("Home", "hunter2"));
+        t.runner.answer("nmcli", &["-t"], saved("Home", ""));
+        let list = ["-t", "-e", "no", "-f", "UUID,TYPE"];
+        let answer = Output::ok("aa-1:802-3-ethernet\nbb-2:802-11-wireless\n");
+        t.runner.answer("nmcli", &list, answer);
+        let show = "802-11-wireless,802-11-wireless-security";
+        let named = [
+            "-s",
+            "-t",
+            "-e",
+            "no",
+            "-f",
+            show,
+            "connection",
+            "show",
+            "Home",
+        ];
+        t.runner.answer(
+            "nmcli",
+            &named,
+            Output::fail(10, "Home - no such connection profile."),
+        );
+        t
+    }
+
+    #[test]
+    fn linux_finds_a_connection_with_another_name() {
+        let mut t = netplan();
+        assert_eq!(odd(&mut t, &["Home"]), Exit::Done);
+        assert!(t.output().contains("Password: hunter2"), "{}", t.output());
+        let last = t.runner.calls().pop().unwrap();
+        assert_eq!(last.last().unwrap(), "bb-2");
+    }
+
+    #[test]
+    fn linux_gives_the_name_of_the_network_and_not_of_the_connection() {
+        let mut t = netplan();
+        assert_eq!(odd(&mut t, &["netplan-wlan0-Home"]), Exit::Done);
+        assert!(t.output().contains("Network:  Home\n"), "{}", t.output());
+    }
+
+    #[test]
+    fn linux_with_no_such_network_fails() {
+        let mut t = netplan();
+        let show = "802-11-wireless,802-11-wireless-security";
+        let named = [
+            "-s",
+            "-t",
+            "-e",
+            "no",
+            "-f",
+            show,
+            "connection",
+            "show",
+            "Cafe",
+        ];
+        t.runner.answer("nmcli", &named, Output::fail(10, "no"));
+        assert_eq!(odd(&mut t, &["Cafe"]), Exit::Failed);
+        assert!(
+            t.output().contains("no saved Wi-Fi network"),
+            "{}",
+            t.output()
+        );
     }
 
     #[test]
