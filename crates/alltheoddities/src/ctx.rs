@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::ask::Ask;
 use crate::host::{Host, Os};
@@ -67,7 +67,7 @@ fn put(path: &Path, new: &[u8], private: bool) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let done = open_new(path, private).and_then(|mut f| f.write_all(new));
             if done.is_err() {
-                let _ = std::fs::remove_file(path);
+                remove_part(path);
             }
             return done;
         }
@@ -84,6 +84,14 @@ fn put(path: &Path, new: &[u8], private: bool) -> std::io::Result<()> {
         let _ = file.set_len(old.len() as u64);
     }
     done
+}
+
+/// Deletes the part of a new file after a write that failed. A link stays: the
+/// person made it, and its target can be on a drive that is away.
+fn remove_part(path: &Path) {
+    if !path.is_symlink() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Makes a file. With `private`, it has the mode 600 from the start.
@@ -142,14 +150,25 @@ impl Ctx<'_> {
         }
     }
 
+    /// An error when `program` is fish and `odd` runs under sudo. fish keeps its
+    /// variables for each person, so it would read and set those of root.
+    fn fish_of_the_person(&self, program: &str) -> Result<()> {
+        if program == "fish" && self.is_admin && self.env.contains_key("SUDO_USER") {
+            bail!("fish keeps its variables for each person. Run odd without sudo");
+        }
+        Ok(())
+    }
+
     /// Runs a command that only reads. It runs in dry-run too.
     pub fn query(&self, program: &str, args: &[&str]) -> Result<Output> {
+        self.fish_of_the_person(program)?;
         self.runner.run(program, args)
     }
 
     /// Runs a command that changes the host. In dry-run it prints the
     /// command, and gives a success with no text.
     pub fn change(&mut self, program: &str, args: &[&str]) -> Result<Output> {
+        self.fish_of_the_person(program)?;
         if self.dry_run {
             let line = std::iter::once(program)
                 .chain(args.iter().copied())
@@ -312,7 +331,7 @@ impl Ctx<'_> {
             } else {
                 std::fs::copy(from, to)
                     .map(|_| ())
-                    .inspect_err(|_| drop(std::fs::remove_file(to)))
+                    .inspect_err(|_| remove_part(to))
             };
             done.with_context(|| format!("could not copy to {}", to.display()))
         })
@@ -559,6 +578,21 @@ mod tests {
             t.ctx().write_file(&path, text).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_keeps_a_link_to_a_folder_that_is_away() {
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.home()).unwrap();
+        let (link, from) = (t.home().join("f"), t.home().join("from"));
+        std::fs::write(&from, "x").unwrap();
+        let target = t.dir.path().join("drive/f");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(t.ctx().write_file(&link, "x").is_err());
+        assert_eq!(std::fs::read_link(&link).ok(), Some(target.clone()));
+        assert!(t.ctx().copy_file(&from, &link).is_err());
+        assert_eq!(std::fs::read_link(&link).ok(), Some(target));
     }
 
     #[cfg(unix)]

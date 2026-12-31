@@ -3,6 +3,7 @@
 //! Each oddity has one file in the state directory. It can hold the old text
 //! of a file and the old value of a setting, so only the person can read it.
 
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -77,6 +78,10 @@ struct File {
     /// Version 2026.12.1 and older do not write it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     admin: bool,
+    /// The checksum of a file before the last change that joined a step. When
+    /// that change did not reach the file, undo still knows the text of `odd`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    earlier: BTreeMap<PathBuf, String>,
 }
 
 /// What `undo` did, and what it skipped, with the reason.
@@ -257,6 +262,8 @@ fn save(ctx: &mut Ctx<'_>, path: &Path, file: &File) -> Result<()> {
     }
     if let Some(dir) = path.parent() {
         ctx.make_private_dir(dir)?;
+        // A run of an older odd under sudo can have made it for root.
+        ctx.give_to_person(dir);
     }
     let new = path.with_extension("json.new");
     let text = serde_json::to_string_pretty(file)?;
@@ -321,11 +328,20 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
             .steps
             .iter_mut()
             .rfind(|s| matches!(s, Undo::RestoreFile { path, .. } if path == p))
+        && let now = text.as_ref().map(|t| sha256_hex(t.as_bytes()))
         && (text == before
-            || text.as_ref().map(|t| sha256_hex(t.as_bytes())).as_ref() == Some(after_sha256))
+            || now.as_ref() == Some(after_sha256)
+            || (now.is_some() && now.as_ref() == file.earlier.get(p)))
     {
         *after_sha256 = new_sum.clone();
+        match now {
+            Some(now) => file.earlier.insert(p.clone(), now),
+            None => file.earlier.remove(p),
+        };
         return save(ctx, &path, &file);
+    }
+    if let Undo::RestoreFile { path: p, .. } = &step {
+        file.earlier.remove(p);
     }
     file.steps.push(step);
     save(ctx, &path, &file)
@@ -437,7 +453,8 @@ pub fn upsert_block(
             path: path.to_owned(),
             name: name.into(),
             comment: "#".into(),
-            made: old.is_none(),
+            // A link to a file that is not there is of the person.
+            made: old.is_none() && !path.is_symlink(),
         };
         record(ctx, oddity, step)?;
     }
@@ -464,19 +481,26 @@ pub fn undo_with(
     keep: &dyn Fn(&Undo, &[Undo]) -> Option<String>,
 ) -> Result<UndoReport> {
     let path = path_of(ctx, oddity);
-    let file = load(&path, oddity)?;
+    let mut file = load(&path, oddity)?;
+    let mut earlier = BTreeMap::new();
     let mut report = UndoReport::default();
     let mut kept = Vec::new();
     for step in file.steps.iter().rev() {
         let done = match keep(step, &kept) {
             Some(why) => Err(anyhow::anyhow!(why)),
-            None => undo_one(ctx, step, call),
+            None => undo_one(ctx, &reached(step, &file.earlier), call),
+        };
+        // The checksum is for the newest step of a file only.
+        let sum = match step {
+            Undo::RestoreFile { path, .. } => file.earlier.remove_entry(path),
+            _ => None,
         };
         match done {
             Ok(()) => report.undone.push(step.describe()),
             Err(why) => {
                 report.skipped.push(format!("{}: {why:#}", step.describe()));
                 kept.push(step.clone());
+                earlier.extend(sum);
             }
         }
     }
@@ -485,10 +509,26 @@ pub fn undo_with(
         let left = File {
             steps: kept,
             admin: file.admin,
+            earlier,
         };
         save(ctx, &path, &left)?;
     }
     Ok(report)
+}
+
+/// The step with the checksum of the text that the file has now, when the last
+/// change of `odd` did not reach the file.
+fn reached(step: &Undo, earlier: &BTreeMap<PathBuf, String>) -> Undo {
+    let mut step = step.clone();
+    if let Undo::RestoreFile {
+        path, after_sha256, ..
+    } = &mut step
+        && let Some(sum) = earlier.get(path)
+        && std::fs::read(path).is_ok_and(|now| sha256_hex(&now) == *sum)
+    {
+        *after_sha256 = sum.clone();
+    }
+    step
 }
 
 /// Reverts only the steps that `pick` chooses, newest first, and takes them out
@@ -507,7 +547,8 @@ pub fn undo_some(
         if !pick(&file.steps[at]) {
             continue;
         }
-        undo_one(ctx, &file.steps[at], call)?;
+        let step = reached(&file.steps[at], &file.earlier);
+        undo_one(ctx, &step, call)?;
         count += 1;
         if !ctx.dry_run {
             file.steps.remove(at);
@@ -817,6 +858,18 @@ mod tests {
     }
 
     #[test]
+    fn under_sudo_a_folder_that_root_made_goes_to_the_person() {
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        record(&mut t.ctx(), "x", run("a", "1")).unwrap();
+        let dir = t.state_dir().to_string_lossy().into_owned();
+        let want = ["chown", "-R", "you", &dir].map(String::from).to_vec();
+        assert!(t.runner.calls().contains(&want), "{:?}", t.runner.calls());
+    }
+
+    #[test]
     fn without_sudo_no_chown() {
         let mut t = TestCtx::new(Os::Linux);
         record(&mut t.ctx(), "x", run("a", "1")).unwrap();
@@ -865,6 +918,31 @@ mod tests {
         };
         assert!(record(&mut t.ctx(), "x", step).is_err());
         assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_step_for_a_new_file_refuses_a_file_that_is_there() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"mine\n");
+        let step = Undo::RestoreFile {
+            path,
+            before: None,
+            after_sha256: sha256_hex(b"new"),
+        };
+        assert!(record(&mut t.ctx(), "x", step).is_err());
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_steps_that_undo_skips_keep_their_order() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("a", &[], Output::fail(1, "no"));
+        let all = [run("a", "1"), run("a", "2")];
+        for step in &all {
+            record(&mut t.ctx(), "x", step.clone()).unwrap();
+        }
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(steps(&t.ctx(), "x").unwrap(), all);
     }
 
     #[test]
@@ -923,6 +1001,52 @@ mod tests {
                 "the first change stays: {report:?}"
             );
         }
+    }
+
+    /// Records a second change that never reaches the file.
+    fn stopped(t: &mut TestCtx, path: &Path, text: &str) {
+        let step = Undo::RestoreFile {
+            path: path.to_owned(),
+            before: read_text(path).unwrap(),
+            after_sha256: sha256_hex(text.as_bytes()),
+        };
+        record(&mut t.ctx(), "x", step).unwrap();
+    }
+
+    #[test]
+    fn undo_goes_back_to_the_first_text_when_a_later_write_failed() {
+        for again in [false, true] {
+            for old in [None, Some("old\n")] {
+                let mut t = TestCtx::new(Os::Linux);
+                let path = no_file(&t);
+                if let Some(old) = old {
+                    std::fs::write(&path, old).unwrap();
+                }
+                rewrite(&mut t, &path, "one\n");
+                stopped(&mut t, &path, "two\n");
+                stopped(&mut t, &path, "three\n");
+                if again {
+                    rewrite(&mut t, &path, "four\n");
+                }
+                let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+                assert!(report.skipped.is_empty(), "{again} {report:?}");
+                assert_eq!(read_text(&path).unwrap().as_deref(), old);
+                assert!(!t.state_dir().join("x.json").exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_a_link_to_a_file_that_odd_made() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = no_file(&t);
+        let target = t.home().join("target");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        put_block(&mut t, &path, "one").unwrap();
+        undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(std::fs::read_link(&path).ok(), Some(target.clone()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
     }
 
     #[test]
