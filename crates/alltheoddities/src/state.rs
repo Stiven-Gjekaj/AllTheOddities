@@ -132,13 +132,18 @@ pub fn lock(ctx: &mut Ctx<'_>) -> Option<std::fs::File> {
     // The home directory needs no new file, and is the same under sudo.
     #[cfg(unix)]
     let file = std::fs::File::open(&ctx.home).ok()?;
-    // Windows locks a file only.
+    // Windows locks a file only, and refuses a file that is open only to append.
     #[cfg(not(unix))]
     let file = {
         std::fs::create_dir_all(&ctx.state_dir).ok()?;
         let path = ctx.state_dir.join("odd.lock");
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true).open(path).ok()?
+        options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .ok()?
     };
     if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
         ctx.say("Another odd makes changes now. This one waits for it.");
