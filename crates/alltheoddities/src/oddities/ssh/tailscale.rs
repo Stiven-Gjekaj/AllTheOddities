@@ -18,6 +18,7 @@ const WINDOWS_CLI: &str = r"C:\Program Files\Tailscale\tailscale.exe";
 const MAC_PKG: &str = "https://pkgs.tailscale.com/stable/Tailscale-latest-macos.pkg";
 const KEYS_PAGE: &str = "https://login.tailscale.com/admin/settings/keys";
 const STATIC_URL: &str = "https://pkgs.tailscale.com/stable/tailscale_latest_";
+const SCRIPT_URL: &str = "https://tailscale.com/install.sh";
 /// The value of `ID` in `/etc/os-release` for each Linux that the install
 /// script of Tailscale knows. The script stops on each other value.
 const SCRIPT_DISTROS: &[&str] = &[
@@ -135,6 +136,24 @@ fn install_static(ctx: &mut Ctx<'_>, arch: &str) -> Result<String> {
     Ok(dir.join("tailscale").to_string_lossy().into_owned())
 }
 
+/// Runs the install script of Tailscale for Linux. odd gets all of it first:
+/// with `curl | sh`, a download that fails is an empty script, which succeeds.
+fn run_script(ctx: &mut Ctx<'_>) -> Result<()> {
+    if ctx.dry_run {
+        ctx.say(&format!("would run: the script {SCRIPT_URL}"));
+        return Ok(());
+    }
+    let script = ctx.http.get(SCRIPT_URL)?;
+    if !script.starts_with("#!") {
+        bail!("{SCRIPT_URL} did not give a script");
+    }
+    let out = ctx.change("sh", &["-c", &script])?;
+    if !out.success() {
+        bail!("{}", out.reason());
+    }
+    Ok(())
+}
+
 /// Installs Tailscale. Gives the path of the CLI when the place of the CLI
 /// is not a usual place.
 fn install(ctx: &mut Ctx<'_>) -> Result<Option<String>> {
@@ -150,12 +169,10 @@ fn install(ctx: &mut Ctx<'_>) -> Result<Option<String>> {
                 ctx.say("The install script of Tailscale does not know this Linux. odd uses the static binaries.");
                 return install_static(ctx, arch).map(Some);
             }
-            let out = ctx.change(
-                "sh",
-                &["-c", "curl -fsSL https://tailscale.com/install.sh | sh"],
-            )?;
-            if !out.success() {
-                ctx.say("The install script of Tailscale failed. odd uses the static binaries.");
+            if let Err(e) = run_script(ctx) {
+                ctx.say(&format!(
+                    "The install script of Tailscale failed: {e:#}. odd uses the static binaries."
+                ));
                 return install_static(ctx, arch).map(Some);
             }
         }
@@ -472,6 +489,8 @@ mod tests {
     const STATUS: &str =
         r#"{"Self":{"DNSName":"box.tail1234.ts.net.","TailscaleIPs":["100.64.0.7","fd7a::7"]}}"#;
 
+    const SCRIPT: &str = "#!/bin/sh\necho install it\n";
+
     fn odd(t: &mut TestCtx, args: &[&str]) -> Exit {
         let argv = ["odd", "ssh", "--tailscale"]
             .iter()
@@ -602,10 +621,39 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.ask.push("y");
         t.ask.push("");
+        t.http.page(super::SCRIPT_URL, SCRIPT);
         t.runner.answer("sh", &["-c"], Output::ok(""));
         odd(&mut t, &[]);
         let sh = t.runner.calls().into_iter().find(|c| c[0] == "sh").unwrap();
-        assert!(sh[2].contains("https://tailscale.com/install.sh"), "{sh:?}");
+        assert_eq!(sh[2], SCRIPT);
+    }
+
+    #[test]
+    fn a_dry_run_names_the_install_script_and_does_not_print_it() {
+        let mut t = bare_linux("ubuntu");
+        t.dry_run = true;
+        t.http.page(super::SCRIPT_URL, SCRIPT);
+        t.ask.push("y");
+        t.ask.push("");
+        odd(&mut t, &[]);
+        assert!(t.output().contains(super::SCRIPT_URL), "{}", t.output());
+        assert!(!t.output().contains("install it"), "{}", t.output());
+    }
+
+    #[test]
+    fn no_install_script_takes_the_static_binaries() {
+        // The site can also answer with a page for a person.
+        for page in [None, Some("<html>Try again later</html>")] {
+            let mut t = bare_linux("ubuntu");
+            if let Some(page) = page {
+                t.http.page(super::SCRIPT_URL, page);
+            }
+            t.ask.push("y");
+            t.ask.push("");
+            assert_eq!(odd(&mut t, &[]), Exit::Done);
+            assert!(!t.runner.calls().iter().any(|c| c[0] == "sh"));
+            tar_call(&t);
+        }
     }
 
     /// A Linux with no Tailscale, that serves each static archive.
@@ -651,6 +699,7 @@ mod tests {
     #[test]
     fn a_failed_install_script_takes_the_static_binaries() {
         let mut t = bare_linux("ubuntu");
+        t.http.page(super::SCRIPT_URL, SCRIPT);
         t.runner
             .answer("sh", &["-c"], Output::fail(1, "no repository"));
         t.ask.push("y");
