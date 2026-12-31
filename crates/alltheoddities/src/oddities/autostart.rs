@@ -314,9 +314,13 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             write_new(ctx, &path, &text)?;
             undo_run(ctx, "systemctl", &["--user", "disable", "--now", &unit])?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
-            ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
             if old == Entry::Odd {
+                // `enable --now` keeps an old command that runs. With both, a
+                // command that ended starts two times.
+                ok(ctx, "systemctl", &["--user", "enable", &unit])?;
                 ok(ctx, "systemctl", &["--user", "restart", &unit])?;
+            } else {
+                ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
             }
         }
         Os::Windows => {
@@ -815,5 +819,18 @@ mod tests {
         assert!(t.output().contains("sync"), "{}", t.output());
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(t.runner.calls().iter().any(|c| c[1] == "delete"));
+    }
+
+    #[test]
+    fn a_second_add_runs_the_command_one_time() {
+        let mut t = host(Os::Linux);
+        odd(&mut t, &["add", "sync", "--", "/bin/a"]);
+        let first = t.runner.calls().len();
+        odd(&mut t, &["add", "sync", "--", "/bin/b"]);
+        let calls = t.runner.calls();
+        // `enable --now` and `restart` each start a command that ended.
+        let starts = |c: &&Vec<String>| c.iter().any(|a| a == "--now" || a == "restart");
+        let starts: Vec<_> = calls[first..].iter().filter(starts).collect();
+        assert_eq!(starts.len(), 1, "{starts:?}");
     }
 }
