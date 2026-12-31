@@ -273,7 +273,10 @@ impl Ctx<'_> {
                 .write(true)
                 .create_new(true)
                 .open(path)
-                .and_then(|mut f| f.write_all(bytes))
+                .and_then(|mut f| {
+                    f.write_all(bytes)
+                        .inspect_err(|_| drop(std::fs::remove_file(path)))
+                })
                 .with_context(|| format!("could not write {}", path.display()))
         })
     }
@@ -291,9 +294,14 @@ impl Ctx<'_> {
         }
         self.make(to, || {
             make_parent(to)?;
-            std::fs::copy(from, to)
-                .with_context(|| format!("could not copy to {}", to.display()))?;
-            Ok(())
+            let done = if to.exists() {
+                std::fs::read(from).and_then(|bytes| put(to, &bytes, false))
+            } else {
+                std::fs::copy(from, to)
+                    .map(|_| ())
+                    .inspect_err(|_| drop(std::fs::remove_file(to)))
+            };
+            done.with_context(|| format!("could not copy to {}", to.display()))
         })
     }
 
@@ -670,5 +678,23 @@ mod tests {
         t.ctx().say_run_again(&args);
         let want = "as administrator: odd env set A 'b c' 'it''s' ''";
         assert!(t.output().contains(want), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_and_a_copy_that_fail_leave_no_part() {
+        let mut t = TestCtx::new(Os::Linux);
+        let (new, old) = (t.home().join("new"), t.home().join("old"));
+        if !on_a_full_disk("a_new_file_and_a_copy_that_fail_leave_no_part") {
+            return;
+        }
+        std::fs::create_dir_all(t.home()).unwrap();
+        std::fs::write(&old, "old").unwrap();
+        // This test program is larger than the limit.
+        let large = std::env::current_exe().unwrap();
+        assert!(t.ctx().create_file(&new, &[b'x'; 9000]).is_err());
+        assert!(!new.exists());
+        assert!(t.ctx().copy_file(&large, &old).is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
     }
 }
