@@ -95,17 +95,32 @@ impl Terminal {
     }
 }
 
+/// Reads answers until one is a yes, a no, or empty for the default. At the
+/// end of the input it takes the default, but a no when the person typed an
+/// answer that `odd` does not know.
+fn yes_no(default: bool, line: &mut dyn FnMut() -> Option<String>) -> bool {
+    let mut end = default;
+    while let Some(answer) = line() {
+        match answer.to_lowercase().as_str() {
+            "y" | "yes" => return true,
+            "n" | "no" => return false,
+            "" => return default,
+            _ => {
+                eprintln!("Answer y or n.");
+                end = false;
+            }
+        }
+    }
+    end
+}
+
 impl Ask for Terminal {
     fn yes_no(&self, question: &str, default: bool) -> bool {
         if self.none() {
             return default;
         }
         let hint = if default { "[Y/n]" } else { "[y/N]" };
-        match self.line(&format!("{question} {hint} ")).as_deref() {
-            Some("y" | "Y" | "yes" | "Yes") => true,
-            Some("n" | "N" | "no" | "No") => false,
-            _ => default,
-        }
+        yes_no(default, &mut || self.line(&format!("{question} {hint} ")))
     }
 
     fn text(&self, question: &str, default: Option<&str>) -> Option<String> {
@@ -170,5 +185,41 @@ mod tests {
     #[test]
     fn no_terminal_at_all_takes_the_defaults() {
         assert_eq!(pick_source(false, false), Source::None);
+    }
+
+    /// Gives the answers in order, then the end of the input.
+    fn ask(lines: &[&str], default: bool) -> (bool, usize) {
+        let mut lines = lines.iter();
+        let mut asked = 0;
+        let answer = yes_no(default, &mut || {
+            asked += 1;
+            lines.next().map(|l| (*l).to_owned())
+        });
+        (answer, asked)
+    }
+
+    #[test]
+    fn yes_and_no_work_in_each_case() {
+        for yes in ["y", "Y", "yes", "Yes", "YES", "yEs"] {
+            assert_eq!(ask(&[yes], false), (true, 1), "{yes}");
+        }
+        for no in ["n", "N", "no", "No", "NO"] {
+            assert_eq!(ask(&[no], true), (false, 1), "{no}");
+        }
+    }
+
+    #[test]
+    fn an_empty_answer_takes_the_default() {
+        assert_eq!(ask(&[""], true), (true, 1));
+        assert_eq!(ask(&[], true), (true, 1));
+        assert_eq!(ask(&[""], false), (false, 1));
+    }
+
+    #[test]
+    fn an_answer_that_odd_does_not_know_asks_again() {
+        assert_eq!(ask(&["nope", "n"], true), (false, 2));
+        assert_eq!(ask(&["no thanks", "yes"], false), (true, 2));
+        // The person typed something, so the end of the input is not a yes.
+        assert_eq!(ask(&["nope"], true), (false, 2));
     }
 }
