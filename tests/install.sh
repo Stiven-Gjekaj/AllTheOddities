@@ -91,6 +91,14 @@ if out=$(HOME="$home" sh "$root/install.sh" 2>&1); then fail "a folder named odd
 echo "$out" | grep -q "is a folder" || fail "no message for a folder named odd: $out"
 [ -z "$(ls -A "$home/.local/bin/odd")" ] || fail "odd went into the folder"
 
+# a_file_with_no_checksum_is_not_installed
+mkdir "$release/nosum"
+cp "$release"/odd-* "$release/nosum/"
+echo "0000  another-file" > "$release/nosum/SHA256SUMS"
+home="$work/home8"; mkdir -p "$home"
+if out=$(HOME="$home" ODD_BASE_URL="$ODD_BASE_URL/nosum" sh "$root/install.sh" 2>&1); then fail "a file with no checksum exited 0"; fi
+[ ! -e "$home/.local/bin/odd" ] || fail "a file with no checksum was installed"
+
 # a_bad_checksum_installs_nothing
 # Change the first digit to another digit. A fixed 0 fails one time in 16,
 # when the real checksum starts with 0.
