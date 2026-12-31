@@ -163,6 +163,9 @@ impl Oddity for Tweaks {
                     ),
             )
     }
+    fn undo_call(&self, _action: &str, _arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        restart_finder(ctx)
+    }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("apply", a)) => {
@@ -199,15 +202,26 @@ fn read(ctx: &Ctx<'_>, s: &Setting) -> Result<Option<String>> {
     })
 }
 
-fn on_value(s: &Setting) -> &'static str {
+/// True when a value, as the host prints it, does the work of the tweak. A
+/// higher limit and a faster key are as good as the ones of the tweak.
+fn is_good(s: &Setting, value: Option<&str>) -> bool {
+    let number = |v: &str| v.parse::<u64>().ok();
+    let Some(value) = value else {
+        return false;
+    };
     match s {
-        Setting::Reg { on, .. } | Setting::Defaults { on, .. } | Setting::Sysctl { on, .. } => on,
+        Setting::Reg { on, .. } => value == *on,
+        Setting::Sysctl { on, .. } => number(value).is_some_and(|v| Some(v) >= number(on)),
+        Setting::Defaults { kind, on, .. } if *kind == "int" => {
+            number(value).is_some_and(|v| Some(v) <= number(on))
+        }
+        Setting::Defaults { kind, on, .. } => defaults_word(kind, value) == defaults_word(kind, on),
     }
 }
 
 fn is_on(ctx: &Ctx<'_>, t: &Tweak) -> Result<bool> {
     for s in t.settings {
-        if read(ctx, s)?.as_deref() != Some(on_value(s)) {
+        if !is_good(s, read(ctx, s)?.as_deref()) {
             return Ok(false);
         }
     }
@@ -225,23 +239,21 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// A bool of `defaults` as `defaults write -bool` takes it.
 fn defaults_word(kind: &str, v: &str) -> String {
-    match (kind, v) {
-        ("bool", "1") => "true".into(),
-        ("bool", "0") => "false".into(),
+    match (kind, v.to_lowercase().as_str()) {
+        ("bool", "1" | "yes" | "true") => "true".into(),
+        ("bool", "0" | "no" | "false") => "false".into(),
         _ => v.into(),
     }
 }
 
 fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
     let before = read(ctx, s)?;
-    if before.as_deref() == Some(on_value(s)) {
+    if is_good(s, before.as_deref()) {
         return Ok(());
     }
     match s {
         Setting::Reg { key, name, on } => {
-            let before = crate::winreg::read(ctx, key, name)?;
-            state::record(ctx, NAME, crate::winreg::undo_step(key, name, before))?;
-            crate::winreg::write(ctx, key, name, "REG_DWORD", on)?;
+            crate::winreg::set(ctx, NAME, key, name, "REG_DWORD", on)?;
         }
         Setting::Defaults {
             domain,
@@ -259,36 +271,25 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
                 ],
                 None => vec!["delete".into(), (*domain).into(), (*key).into()],
             };
-            state::record(
-                ctx,
-                NAME,
-                Undo::Run {
-                    program: "defaults".into(),
-                    args: undo,
-                },
-            )?;
             let word = defaults_word(kind, on);
-            let out = ctx.change(
-                "defaults",
-                &["write", domain, key, &format!("-{kind}"), &word],
-            )?;
-            if !out.success() {
-                bail!("defaults write {domain} {key} failed: {}", out.reason());
-            }
+            let write = ["write", domain, key, &format!("-{kind}"), &word];
+            let query = ["defaults", "read", domain, key];
+            state::change_value(ctx, NAME, &query, ("defaults", undo), &mut |ctx| {
+                let out = ctx.change("defaults", &write)?;
+                if !out.success() {
+                    bail!("defaults write {domain} {key} failed: {}", out.reason());
+                }
+                Ok(())
+            })?;
         }
         Setting::Sysctl { key, on } => {
+            let Some(value) = before else {
+                bail!("this kernel has no value {key}");
+            };
             let path = ctx.sys_path(SYSCTL_FILE);
-            let old = std::fs::read_to_string(&path).ok();
+            let old = state::read_text(&path)?;
             let text =
                 format!("# odd tweaks. odd tweaks --undo removes this file.\n{key} = {on}\n");
-            state::record(
-                ctx,
-                NAME,
-                Undo::Run {
-                    program: "sysctl".into(),
-                    args: vec!["--system".into()],
-                },
-            )?;
             state::record(
                 ctx,
                 NAME,
@@ -299,14 +300,38 @@ fn set(ctx: &mut Ctx<'_>, s: &Setting) -> Result<()> {
                 },
             )?;
             ctx.write_file(&path, &text)?;
-            ctx.change("sysctl", &["--system"])?;
+            let file = path.to_string_lossy().into_owned();
+            // The kernel keeps a value when its file goes, so undo sets it.
+            let undo = vec!["-w".into(), format!("{key}={value}")];
+            let query = ["sysctl", "-n", key];
+            state::change_value(ctx, NAME, &query, ("sysctl", undo), &mut |ctx| {
+                let out = ctx.change("sysctl", &["-p", &file])?;
+                if !out.success() {
+                    bail!("sysctl -p {file} failed: {}", out.reason());
+                }
+                Ok(())
+            })?;
+            if !ctx.dry_run && !is_good(s, read(ctx, s)?.as_deref()) {
+                bail!("the kernel did not take {key} = {on}");
+            }
         }
     }
     Ok(())
 }
 
+/// Finder reads its settings when it starts. `killall` fails when Finder does
+/// not run, and then there is nothing to do.
+fn restart_finder(ctx: &mut Ctx<'_>) -> Result<()> {
+    ctx.change("killall", &["Finder"]).map(|_| ())
+}
+
 fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
     let os = ctx.host.os;
+    if os == Os::MacOs && ctx.env.contains_key("SUDO_USER") {
+        ctx.say("These settings belong to one person, and sudo changes the ones of root.");
+        ctx.say("Run odd tweaks apply without sudo.");
+        return Ok(Exit::Usage);
+    }
     for name in only {
         if !of_host(os).any(|t| t.name == name) {
             let names: Vec<&str> = of_host(os).map(|t| t.name).collect();
@@ -343,19 +368,26 @@ fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
         ctx.say("Each tweak is on already.");
         return Ok(Exit::Done);
     }
+    let finder = os == Os::MacOs && todo.iter().any(|t| t.name == "hidden-files");
+    if finder {
+        // The first record is the last step of undo.
+        let step = Undo::Call {
+            action: "restart".into(),
+            arg: "Finder".into(),
+        };
+        state::record(ctx, NAME, step)?;
+    }
     for t in &todo {
         for s in t.settings {
             set(ctx, s)?;
         }
         ctx.done(&format!("{} is on.", t.name));
     }
-    if os == Os::MacOs {
-        if todo.iter().any(|t| t.name == "hidden-files") {
-            let _ = ctx.change("killall", &["Finder"]);
-        }
-        if todo.iter().any(|t| t.name == "key-repeat") {
-            ctx.done("Key repeat changes at the next login.");
-        }
+    if finder {
+        restart_finder(ctx)?;
+    }
+    if todo.iter().any(|t| t.name == "key-repeat") {
+        ctx.done("Key repeat changes at the next login.");
     }
     Ok(Exit::Done)
 }
@@ -562,19 +594,51 @@ mod tests {
         );
     }
 
+    /// Linux with a limit of 8192, which the apply makes 524288. The apply
+    /// reads the value three times before the change.
+    fn linux() -> TestCtx {
+        let t = TestCtx::new(Os::Linux);
+        t.runner.answer("sysctl", &["-n"], Output::ok("524288\n"));
+        for _ in 0..3 {
+            t.runner
+                .answer_once("sysctl", &["-n"], Output::ok("8192\n"));
+        }
+        t.runner.answer("sysctl", &["-p"], Output::ok(""));
+        t.runner.answer("sysctl", &["-w"], Output::ok(""));
+        t
+    }
+
     #[test]
     fn linux_writes_the_sysctl_file() {
-        let mut t = TestCtx::new(Os::Linux);
-        t.runner.answer("sysctl", &["-n"], Output::ok("8192\n"));
-        t.runner.answer("sysctl", &["--system"], Output::ok(""));
+        let mut t = linux();
         assert_eq!(odd(&mut t, &["apply"]), Exit::Done);
         let text = std::fs::read_to_string(t.sys("/etc/sysctl.d/90-odd.conf")).unwrap();
         assert!(
             text.contains("fs.inotify.max_user_watches = 524288"),
             "{text}"
         );
-        odd(&mut t, &["--undo"]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!t.sys("/etc/sysctl.d/90-odd.conf").exists());
+        let set = ["sysctl", "-w", "fs.inotify.max_user_watches=8192"];
+        assert!(t.runner.calls().contains(&set.map(String::from).to_vec()));
+    }
+
+    #[test]
+    fn a_kernel_value_that_did_not_change_is_a_failure() {
+        let mut t = linux();
+        let denied = Output::fail(1, "permission denied");
+        t.runner.answer("sysctl", &["-p"], denied);
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Failed);
+        assert!(!t.output().contains(" is on."), "{}", t.output());
+
+        let mut t = linux();
+        t.runner.answer("sysctl", &["-n"], Output::ok("8192\n"));
+        for _ in 0..3 {
+            t.runner
+                .answer_once("sysctl", &["-n"], Output::ok("8192\n"));
+        }
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Failed);
+        assert!(t.output().contains("did not take"), "{}", t.output());
     }
 
     #[test]
@@ -583,5 +647,102 @@ mod tests {
         odd(&mut t, &["apply", "--dry-run"]);
         assert!(t.output().contains("would run: reg add"), "{}", t.output());
         assert!(!t.output().contains(" is on."), "{}", t.output());
+    }
+
+    #[test]
+    fn a_better_value_stays() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("sysctl", &["-n"], Output::ok("1048576\n"));
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Done);
+        assert!(!t.sys("/etc/sysctl.d/90-odd.conf").exists());
+
+        let mut t = macos();
+        let repeat = ["read", "NSGlobalDomain", "KeyRepeat"];
+        t.runner.answer("defaults", &repeat, Output::ok("1\n"));
+        assert_eq!(odd(&mut t, &["apply", "--only", "key-repeat"]), Exit::Done);
+        let writes: Vec<String> = t
+            .runner
+            .calls()
+            .iter()
+            .filter(|c| c[1] == "write")
+            .map(|c| c[3].clone())
+            .collect();
+        assert_eq!(writes, ["InitialKeyRepeat"]);
+    }
+
+    #[test]
+    fn a_word_is_a_bool_of_defaults() {
+        let shown = ["read", "com.apple.finder", "AppleShowAllFiles"];
+        let args = ["apply", "--only", "hidden-files"];
+        let mut t = macos();
+        t.runner.answer("defaults", &shown, Output::ok("YES\n"));
+        odd(&mut t, &args);
+        assert!(t.output().contains("on already"), "{}", t.output());
+
+        t.runner.answer("defaults", &shown, Output::ok("NO\n"));
+        odd(&mut t, &args);
+        odd(&mut t, &["--undo"]);
+        let calls = t.runner.calls();
+        let back = calls.iter().rfind(|c| c[1] == "write").unwrap();
+        assert_eq!(back[4..], ["-bool", "false"]);
+    }
+
+    #[test]
+    fn undo_keeps_a_value_that_changed_later() {
+        let mut t = windows();
+        odd(&mut t, &["apply", "--only", "file-extensions"]);
+        reg_value(&t, ADV, "HideFileExt", Some("0x2"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(adds(&t).len(), 1);
+
+        let mut t = macos();
+        odd(&mut t, &["apply", "--only", "key-repeat"]);
+        let repeat = ["read", "NSGlobalDomain", "KeyRepeat"];
+        t.runner.answer("defaults", &repeat, Output::ok("4\n"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c.last().unwrap() == "6"));
+    }
+
+    #[test]
+    fn undo_restarts_finder_last() {
+        let mut t = macos();
+        odd(&mut t, &["apply", "--only", "hidden-files"]);
+        t.runner
+            .answer("killall", &[], Output::fail(1, "No matching processes"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = t.runner.calls();
+        let changes: Vec<&str> = calls
+            .iter()
+            .filter(|c| c[1] != "read")
+            .map(|c| c[0].as_str())
+            .collect();
+        assert_eq!(changes, ["defaults", "killall", "defaults", "killall"]);
+    }
+
+    #[test]
+    fn macos_under_sudo_changes_nothing() {
+        let mut t = macos();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        assert_eq!(odd(&mut t, &["apply"]), Exit::Usage);
+        assert!(t.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn a_record_of_an_older_version_still_undoes() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner.answer("sysctl", &["--system"], Output::ok(""));
+        let path = t.sys("/etc/sysctl.d/90-odd.conf");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "text of odd\n").unwrap();
+        let old = serde_json::json!({ "steps": [
+            { "kind": "run", "program": "sysctl", "args": ["--system"] },
+            { "kind": "restore-file", "path": path, "before": null,
+              "after_sha256": state::sha256_hex(b"text of odd\n") },
+        ]});
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        std::fs::write(t.state_dir().join("tweaks.json"), old.to_string()).unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!path.exists());
+        assert_eq!(t.runner.calls(), [["sysctl", "--system"]]);
     }
 }

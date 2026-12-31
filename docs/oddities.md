@@ -5,7 +5,8 @@
 # The oddities
 
 This document says what each oddity changes on each host, and what `--undo`
-does. Each oddity is **experimental** until the first release.
+does. Each oddity is **experimental**: [releasing.md](releasing.md) says when
+one becomes stable.
 
 Each change goes into a record before `odd` makes it:
 `~/.local/state/odd/<oddity>.json` on macOS and Linux, and
@@ -201,11 +202,15 @@ turns on the ones that are off. `--only <name>` selects tweaks, and
 | Windows | hidden-files | no | `Hidden` = 1 |
 | Windows | long-paths | yes | `LongPathsEnabled` = 1 |
 | Windows | developer-mode | yes | `AllowDevelopmentWithoutDevLicense` = 1 |
-| macOS | hidden-files | no | `com.apple.finder AppleShowAllFiles` = true, then restarts Finder |
+| macOS | hidden-files | no | `com.apple.finder AppleShowAllFiles` = true, then restarts Finder. Undo restarts it too. |
 | macOS | key-repeat | no | `KeyRepeat` = 2, `InitialKeyRepeat` = 15, from the next login |
-| Linux | inotify-watches | yes | `fs.inotify.max_user_watches = 524288` in `/etc/sysctl.d/90-odd.conf` |
+| Linux | inotify-watches | yes | `fs.inotify.max_user_watches = 524288` in `/etc/sysctl.d/90-odd.conf`, then `sysctl -p` for that file |
 
-Undo puts back each value before, or deletes a value that did not exist.
+A higher number of watches and a faster key repeat stay as they are. On macOS,
+run `apply` without `sudo`, because `sudo` changes the settings of root.
+
+Undo puts back each value before, or deletes a value that did not exist. It
+keeps a value that changed again after `odd` set it.
 
 ## odd hostname
 
@@ -305,9 +310,28 @@ files that exist: `.ssh/config`, `.gitconfig`, `.gitconfig-*`, `.profile`,
 `.zprofile`, `.bashrc`, `.zshrc`. It sends a private key only when you name
 it.
 
-`odd carry receive` waits for the files, unpacks them into
-`~/.local/state/odd/carry/files`, and lists them. `--apply` copies them into
-your home directory. Undo puts back the files before.
+When a settings file is a link, `odd` sends the text of its target.
+
+`odd carry receive` gets the files, unpacks them into
+`~/.local/state/odd/carry/files`, and lists them. On Linux, it waits for them
+with `tailscale file get`. On macOS and Windows, Tailscale puts them in
+Downloads, so `odd` looks there, and asks before it takes an archive. `odd`
+does not touch the other files that Taildrop gives it, and names them.
+
+`--apply` copies the files into your home directory:
+
+- It uses the files of the last receive only. The files of an older receive
+  that you did not apply go to `carry/earlier`.
+- When you run `receive` first and `--apply` later, a file in your home
+  directory that is newer than the one that came stays.
+- A file keeps its mode. A file in `.ssh` is for you only.
+- A private key that is there stays. The one that came goes to
+  `carry/not-copied`, and `odd` names it. So the record holds no private key.
+- When `odd` did not copy each file, it names each one, keeps it in
+  `carry/not-copied`, and exits 1. After a full copy it deletes the folder.
+
+An archive that is damaged stops no other one. It stays with `.bad` after its
+name. Undo puts back the files before.
 
 ## odd remote
 
@@ -327,7 +351,9 @@ that was on before stays on.
 `odd font <file | folder | archive | name>` installs each `.ttf` and `.otf`
 that it finds, for the user only, with no administrator. A name such as
 `JetBrainsMono` downloads that Nerd Font from its latest release (`.zip` on
-macOS and Windows, `.tar.xz` on Linux), and `tar` unpacks it.
+macOS and Windows, `.tar.xz` on Linux), and `tar` unpacks it. On Linux, a
+`.zip` of your own needs `unzip`. A file or a folder with that name wins over
+the Nerd Font.
 
 | Host | Where the fonts go | Then |
 | :-- | :-- | :-- |
@@ -335,7 +361,8 @@ macOS and Windows, `.tar.xz` on Linux), and `tar` unpacks it.
 | Linux | `~/.local/share/fonts` | `fc-cache -f` |
 | Windows | `%LOCALAPPDATA%\Microsoft\Windows\Fonts` | a value `<name> (TrueType)` in `HKCU\...\Fonts` |
 
-A font file that is there already stays. Undo deletes the files that `odd`
+A font file that is there already stays. On Windows, `odd` still adds its
+registry value when it has none. Undo deletes the files that `odd`
 copied, and their registry values.
 
 ## odd devcert
@@ -369,17 +396,33 @@ has its update command: `/etc/pki/trust/anchors` (openSUSE),
 | Linux | `~/.config/systemd/user/odd-<name>.service`, then `systemctl --user enable --now` |
 | Windows | The value `odd-<name>` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
 
-Each argument stays whole, with its spaces and quotes. `remove` and undo
-reverse it.
+On macOS and Linux, the command also starts at once. A second `add` with the
+same name stops the old command and starts the new one.
+
+Each argument stays whole, with its spaces and quotes. The path of the command
+must be a full path, or a name with no slash. Run `odd autostart` without
+`sudo`, because a login belongs to one person.
+
+`remove` and undo reverse it. `odd` changes, removes and lists only an entry
+that it made.
 
 ## odd cache-purge
 
 `odd cache-purge` lists the caches that exist, with their size and the number
 of files, and asks for each one. `--all` deletes each one, `--only <name>`
-selects, and `--list` deletes nothing. The caches: npm, pnpm, yarn, pip,
-cargo, go, gradle, and on macOS xcode (DerivedData) and homebrew. A link in a
-cache goes, and its target stays. Each tool fills its cache again when it
-needs it, so there is no undo.
+selects, and `--list` deletes nothing. Use one of the three. The caches: npm,
+pnpm, yarn, pip, cargo, go, gradle, and on macOS xcode (DerivedData) and
+homebrew. A link in a cache goes, and its target stays. A cache folder that is
+itself a link stays, and `odd` names its target. Each tool fills its cache
+again when it needs it, so there is no undo.
+
+The store of pnpm is more than a cache: global tools and some projects have
+links into it. So `odd` runs `pnpm store prune`, which deletes only the
+packages that nothing uses. With no `pnpm` on PATH, the store stays.
+
+`odd` reads `npm_config_cache`, `CARGO_HOME` and `GRADLE_USER_HOME`, and
+`XDG_CACHE_HOME` on Linux. When one cache fails, `odd` deletes the others and
+exits 1.
 
 ## odd apps
 
@@ -399,7 +442,8 @@ macOS (it offers to install Homebrew), apt, dnf or pacman on Linux (with
 `sudo`), and winget on Windows. `odd apps catalog` lists the names that `odd`
 knows: git, gh, vscode, firefox, chrome, nodejs, python, rustup, ripgrep, fd,
 jq, neovim, tmux, vlc, obsidian. A `[custom.<name>]` table wins over the
-catalog.
+catalog. A name that `odd` does not know makes the exit code 1, after the
+other apps are installed.
 
 ## odd dualboot-clock
 

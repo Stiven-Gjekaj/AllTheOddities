@@ -256,7 +256,10 @@ fn commands(m: Manager, brew: &str, ids: &Ids) -> Option<(Vec<String>, Vec<Strin
         }
         Manager::Apt => {
             let p = ids.apt.as_ref()?;
-            (v(&["apt-get", "install", "-y", p]), v(&["dpkg", "-s", p]))
+            (
+                v(&["apt-get", "install", "-y", p]),
+                v(&["dpkg-query", "-W", "-f=${Status}", p]),
+            )
         }
         Manager::Dnf => {
             let p = ids.dnf.as_ref()?;
@@ -301,11 +304,17 @@ fn install(ctx: &mut Ctx<'_>, path: &std::path::Path) -> Result<Exit> {
                 ) {
                     bail!("odd apps needs Homebrew on macOS");
                 }
-                let script = "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"";
+                // With curl inside the arguments of bash, a failed download is
+                // an empty script, and that succeeds.
+                let script = "script=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh) && /bin/bash -c \"$script\"";
                 if ctx.interactive("/bin/bash", &["-c", script])? != 0 {
                     bail!("the install of Homebrew failed");
                 }
-                brew(ctx).unwrap_or_else(|| "/opt/homebrew/bin/brew".into())
+                match brew(ctx) {
+                    Some(b) => b,
+                    None if ctx.dry_run => "/opt/homebrew/bin/brew".into(),
+                    None => bail!("the script of Homebrew ended, but there is no brew"),
+                }
             }
         };
     }
@@ -317,6 +326,7 @@ fn install(ctx: &mut Ctx<'_>, path: &std::path::Path) -> Result<Exit> {
                 "odd does not know {name}. Add [custom.{name}] to {}.",
                 path.display()
             ));
+            failed.push(name.clone());
             continue;
         };
         let Some((install, check)) = commands(m, &brew_path, &ids) else {
@@ -326,7 +336,11 @@ fn install(ctx: &mut Ctx<'_>, path: &std::path::Path) -> Result<Exit> {
             continue;
         };
         let check_refs: Vec<&str> = check.iter().skip(1).map(String::as_str).collect();
-        if ctx.query(&check[0], &check_refs).is_ok_and(|o| o.success()) {
+        // dpkg knows a package that was removed too: "deinstall ok config-files".
+        let installed = |o: crate::run::Output| {
+            o.success() && (m != Manager::Apt || o.stdout.trim_end().ends_with(" installed"))
+        };
+        if ctx.query(&check[0], &check_refs).is_ok_and(installed) {
             ctx.say(&format!("{name} is installed already."));
             continue;
         }
@@ -446,10 +460,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_app_is_named_and_skipped() {
+    fn an_unknown_app_fails_and_the_others_install() {
         let mut t = mac();
         file(&t, r#"apps = ["nope", "jq"]"#);
-        assert_eq!(odd(&mut t, &["install"]), Exit::Done);
+        assert_eq!(odd(&mut t, &["install"]), Exit::Failed);
         assert!(t.output().contains("nope"), "{}", t.output());
         assert_eq!(installs(&t), vec![vec!["brew", "install", "jq"]]);
     }
@@ -481,7 +495,7 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.distro = Some("debian".into());
         t.runner
-            .answer("dpkg", &[], Output::fail(1, "not installed"));
+            .answer("dpkg-query", &[], Output::fail(1, "not installed"));
         t.runner.answer("apt-get", &[], Output::ok(""));
         file(&t, r#"apps = ["git", "fd"]"#);
         odd(&mut t, &["install"]);
@@ -525,5 +539,49 @@ mod tests {
         odd(&mut t, &["init", "--dry-run"]);
         assert!(t.output().contains("would write"), "{}", t.output());
         assert!(!t.output().contains("Edit "), "{}", t.output());
+    }
+
+    #[test]
+    fn a_removed_debian_package_is_not_installed() {
+        for (status, count) in [
+            ("install ok installed", 0),
+            ("deinstall ok config-files", 1),
+            ("unknown ok not-installed", 1),
+        ] {
+            let mut t = TestCtx::new(Os::Linux);
+            t.distro = Some("debian".into());
+            t.runner.answer("dpkg-query", &[], Output::ok(status));
+            t.runner.answer("apt-get", &[], Output::ok(""));
+            file(&t, r#"apps = ["git"]"#);
+            assert_eq!(odd(&mut t, &["install"]), Exit::Done);
+            assert_eq!(installs(&t).len(), count, "{status}");
+        }
+    }
+
+    #[test]
+    fn no_brew_after_its_script_is_a_failure() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.runner.answer("/bin/bash", &[], Output::ok(""));
+        t.ask.push("y");
+        file(&t, r#"apps = ["git"]"#);
+        assert_eq!(odd(&mut t, &["install"]), Exit::Failed);
+        assert!(t.output().contains("there is no brew"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_download_of_the_brew_script_fails() {
+        let mut t = TestCtx::new(Os::MacOs);
+        t.runner.answer("/bin/bash", &[], Output::ok(""));
+        t.ask.push("y");
+        file(&t, r#"apps = ["git"]"#);
+        odd(&mut t, &["install"]);
+        // `false` takes the place of curl, so nothing goes on the network.
+        let script = t.runner.calls()[0][2].replace("curl", "false");
+        let status = std::process::Command::new("/bin/bash")
+            .args(["-c", &script])
+            .status()
+            .unwrap();
+        assert!(!status.success());
     }
 }

@@ -50,6 +50,12 @@ impl Oddity for Autostart {
         .subcommand(Command::new("list").about("List the commands that odd added"))
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
+        let changes = matches!(m.subcommand_name(), Some("add" | "remove"));
+        if changes && ctx.env.contains_key("SUDO_USER") {
+            ctx.say("A login belongs to one person, and sudo changes the one of root.");
+            ctx.say("Run odd autostart without sudo.");
+            return Ok(Exit::Usage);
+        }
         match m.subcommand() {
             Some(("add", a)) => {
                 let name = a.get_one::<String>("name").cloned().unwrap_or_default();
@@ -108,6 +114,69 @@ fn unit_path(ctx: &Ctx<'_>, name: &str) -> PathBuf {
         .join(unit_name(name))
 }
 
+/// The start of each unit that odd writes.
+fn unit_head(name: &str) -> String {
+    format!("[Unit]\nDescription=odd autostart {name}\n")
+}
+
+/// The start of each launch agent that odd writes.
+fn agent_head(name: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.odd.{name}</string>\n  <key>ProgramArguments</key>\n"
+    )
+}
+
+/// Who made the entry with this name.
+#[derive(PartialEq)]
+enum Entry {
+    None,
+    Odd,
+    Other,
+}
+
+fn entry(ctx: &Ctx<'_>, name: &str) -> Result<Entry> {
+    let (path, head) = match ctx.host.os {
+        Os::MacOs => (agent_path(ctx, name), agent_head(name)),
+        Os::Linux => (unit_path(ctx, name), unit_head(name)),
+        Os::Windows => {
+            // A Run value has no place for a mark, so the record tells.
+            let value = format!("odd-{name}");
+            if crate::winreg::read(ctx, RUN_KEY, &value)?.is_none() {
+                return Ok(Entry::None);
+            }
+            let recorded = state::steps(ctx, NAME)?
+                .iter()
+                .any(|s| belongs(s, name, ctx));
+            return Ok(if recorded { Entry::Odd } else { Entry::Other });
+        }
+    };
+    if path.symlink_metadata().is_err() {
+        return Ok(Entry::None);
+    }
+    let made = matches!(state::read_text(&path), Ok(Some(text)) if text.starts_with(&head));
+    Ok(if made { Entry::Odd } else { Entry::Other })
+}
+
+/// True for a recorded step of the command with this name.
+fn belongs(step: &Undo, name: &str, ctx: &Ctx<'_>) -> bool {
+    let path = match ctx.host.os {
+        Os::MacOs => agent_path(ctx, name),
+        _ => unit_path(ctx, name),
+    };
+    let ids = [
+        path.to_string_lossy().into_owned(),
+        unit_name(name),
+        format!("odd-{name}"),
+    ];
+    match step {
+        Undo::RestoreFile { path: p, .. } => *p == path,
+        Undo::Run { args, .. } | Undo::SetValue { args, .. } => {
+            args.iter().any(|a| ids.contains(a))
+        }
+        _ => false,
+    }
+}
+
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -132,15 +201,27 @@ pub fn systemd_line(args: &[String]) -> String {
 }
 
 /// A command line of Windows: an argument with a space or a quote goes in
-/// double quotes, with each quote as `\"`.
+/// double quotes, with each quote as `\"`. Windows reads `\\` as one backslash
+/// only before a quote, so each backslash there is doubled.
 pub fn windows_line(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.is_empty() || a.contains([' ', '\t', '"']) {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                a.clone()
+    let quoted = |a: &str| {
+        let mut line = String::from("\"");
+        let mut slashes = 0;
+        for c in a.chars() {
+            if c == '"' {
+                line.push_str(&"\\".repeat(slashes + 1));
             }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+            line.push(c);
+        }
+        line.push_str(&"\\".repeat(slashes));
+        line.push('"');
+        line
+    };
+    args.iter()
+        .map(|a| match a.is_empty() || a.contains([' ', '\t', '"']) {
+            true => quoted(a),
+            false => a.clone(),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -167,7 +248,7 @@ fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
 
 /// Writes a new file, and records that undo deletes it.
 fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()> {
-    let before = std::fs::read_to_string(path).ok();
+    let before = state::read_text(path)?;
     state::record(
         ctx,
         NAME,
@@ -181,6 +262,18 @@ fn write_new(ctx: &mut Ctx<'_>, path: &std::path::Path, text: &str) -> Result<()
 }
 
 fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
+    // The login starts the command in another folder than this one.
+    let program = std::path::Path::new(&command[0]);
+    if program.components().count() > 1 && !command[0].starts_with(['/', '\\', '%']) {
+        let full = program.is_absolute() || command[0].get(1..2) == Some(":");
+        if !full {
+            bail!("{} is a relative path. Give the full path", command[0]);
+        }
+    }
+    let old = entry(ctx, name)?;
+    if old == Entry::Other {
+        bail!("this computer has an entry {name} that odd did not make. Use another name");
+    }
     match ctx.host.os {
         Os::MacOs => {
             let path = agent_path(ctx, name);
@@ -189,18 +282,30 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
                 .map(|a| format!("    <string>{}</string>\n", xml(a)))
                 .collect();
             let text = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.odd.{name}</string>\n  <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+                "{}  <array>\n{args}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n",
+                agent_head(name)
             );
+            let p = path.to_string_lossy().into_owned();
+            if old == Entry::Odd {
+                // launchd keeps the old command of a label that is loaded. A
+                // label that is not loaded gives an error, which is no fault.
+                ctx.change("launchctl", &["unload", "-w", &p])?;
+            }
             // Undo runs newest first: unload, then delete the file.
             write_new(ctx, &path, &text)?;
-            let p = path.to_string_lossy().into_owned();
             undo_run(ctx, "launchctl", &["unload", "-w", &p])?;
             ok(ctx, "launchctl", &["load", "-w", &p])?;
+            // `launchctl load` can fail with exit code 0.
+            let label = format!("com.odd.{name}");
+            if !ctx.dry_run && !ctx.query("launchctl", &["list", &label])?.success() {
+                bail!("launchd did not take {p}");
+            }
         }
         Os::Linux => {
             let path = unit_path(ctx, name);
             let text = format!(
-                "[Unit]\nDescription=odd autostart {name}\n\n[Service]\nExecStart={}\n\n[Install]\nWantedBy=default.target\n",
+                "{}\n[Service]\nExecStart={}\n\n[Install]\nWantedBy=default.target\n",
+                unit_head(name),
                 systemd_line(command)
             );
             let unit = unit_name(name);
@@ -210,40 +315,77 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             undo_run(ctx, "systemctl", &["--user", "disable", "--now", &unit])?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
             ok(ctx, "systemctl", &["--user", "enable", "--now", &unit])?;
+            if old == Entry::Odd {
+                ok(ctx, "systemctl", &["--user", "restart", &unit])?;
+            }
         }
         Os::Windows => {
             let value = format!("odd-{name}");
-            let before = crate::winreg::read(ctx, RUN_KEY, &value)?;
-            state::record(ctx, NAME, crate::winreg::undo_step(RUN_KEY, &value, before))?;
-            crate::winreg::write(ctx, RUN_KEY, &value, "REG_SZ", &windows_line(command))?;
+            let line = windows_line(command);
+            crate::winreg::set(ctx, NAME, RUN_KEY, &value, "REG_SZ", &line)?;
         }
     }
-    ctx.done(&format!("{name} starts at each login."));
+    ctx.done(&match ctx.host.os {
+        Os::Windows => format!("{name} starts at each login."),
+        _ => format!("{name} runs now, and starts at each login."),
+    });
+    Ok(())
+}
+
+/// Stops a command that runs now. When it fails, the command does not start at
+/// the next login, because its file goes. So that is not an error.
+fn stop(ctx: &mut Ctx<'_>, name: &str, program: &str, args: &[&str]) -> Result<()> {
+    let out = ctx.change(program, args)?;
+    if !out.success() {
+        let why = out.reason();
+        ctx.say(&format!(
+            "{name} can run until you log out, because {program} failed: {why}"
+        ));
+    }
+    Ok(())
+}
+
+/// Drops the undo steps of a command that is gone. The reload of systemd stays
+/// while another command needs it.
+fn forget(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
+    let is_reload = |s: &Undo| matches!(s, Undo::Run { args, .. } if args.last().is_some_and(|a| a == "daemon-reload"));
+    let mine: Vec<Undo> = state::steps(ctx, NAME)?
+        .into_iter()
+        .filter(|s| belongs(s, name, ctx))
+        .collect();
+    state::forget(ctx, NAME, &|s| mine.contains(s))?;
+    if state::steps(ctx, NAME)?.iter().all(is_reload) {
+        state::forget(ctx, NAME, &is_reload)?;
+    }
     Ok(())
 }
 
 fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
+    match entry(ctx, name)? {
+        Entry::Odd => {}
+        Entry::Other => bail!("odd did not make the entry {name}, so odd keeps it"),
+        Entry::None => bail!("odd autostart has no command {name}. odd autostart list shows them"),
+    }
     match ctx.host.os {
         Os::MacOs => {
             let path = agent_path(ctx, name);
             let p = path.to_string_lossy().into_owned();
-            let _ = ctx.change("launchctl", &["unload", "-w", &p]);
-            if path.exists() {
-                ctx.remove_file(&path)?;
-            }
+            stop(ctx, name, "launchctl", &["unload", "-w", &p])?;
+            ctx.remove_file(&path)?;
+            forget(ctx, name)?;
         }
         Os::Linux => {
             let unit = unit_name(name);
-            let _ = ctx.change("systemctl", &["--user", "disable", "--now", &unit]);
-            let path = unit_path(ctx, name);
-            if path.exists() {
-                ctx.remove_file(&path)?;
-            }
+            let disable = ["--user", "disable", "--now", &unit];
+            stop(ctx, name, "systemctl", &disable)?;
+            ctx.remove_file(&unit_path(ctx, name))?;
+            forget(ctx, name)?;
             ok(ctx, "systemctl", &["--user", "daemon-reload"])?;
         }
         Os::Windows => {
             let value = format!("odd-{name}");
-            let _ = ctx.change("reg", &["delete", RUN_KEY, "/v", &value, "/f"]);
+            ok(ctx, "reg", &["delete", RUN_KEY, "/v", &value, "/f"])?;
+            forget(ctx, name)?;
         }
     }
     ctx.done(&format!("{name} no longer starts at login."));
@@ -287,6 +429,13 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
                 .collect()
         }
     };
+    let mut ours = Vec::new();
+    for name in names {
+        if entry(ctx, &name)? == Entry::Odd {
+            ours.push(name);
+        }
+    }
+    let names = ours;
     if names.is_empty() {
         ctx.say("odd autostart has added no command.");
     }
@@ -459,8 +608,212 @@ mod tests {
     fn a_dry_run_does_not_say_that_the_program_starts() {
         let mut t = host(Os::Linux);
         odd(&mut t, &["add", "x", "--dry-run", "--", "/bin/x"]);
-        odd(&mut t, &["remove", "x", "--dry-run"]);
         assert!(!t.output().contains("at each login."), "{}", t.output());
+        odd(&mut t, &["add", "x", "--", "/bin/x"]);
+        t.out.clear();
+        assert_eq!(odd(&mut t, &["remove", "x", "--dry-run"]), Exit::Done);
         assert!(!t.output().contains("no longer"), "{}", t.output());
+    }
+
+    #[test]
+    fn windows_doubles_a_backslash_only_before_a_quote() {
+        let line = |a: &str| windows_line(&[a.into()]);
+        assert_eq!(line(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(line(r#"say \"hi""#), r#""say \\\"hi\"""#);
+        assert_eq!(line(r"C:\dir\"), r"C:\dir\");
+    }
+
+    #[test]
+    fn an_entry_of_the_person_stays() {
+        for (os, rel) in [
+            (Os::Linux, ".config/systemd/user/odd-jobs.service"),
+            (Os::MacOs, "Library/LaunchAgents/com.odd.jobs.plist"),
+        ] {
+            let mut t = host(os);
+            let path = t.home().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "mine").unwrap();
+            assert_eq!(odd(&mut t, &["remove", "jobs"]), Exit::Failed);
+            assert_eq!(odd(&mut t, &["add", "jobs", "--", "/x"]), Exit::Failed);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+            assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
+            t.out.clear();
+            odd(&mut t, &["list"]);
+            assert!(!t.output().contains("jobs"), "{}", t.output());
+        }
+    }
+
+    /// The answer of `reg` for the Run key with one value in it.
+    fn run_value(t: &TestCtx, name: &str) {
+        let out = Output::ok(&format!(
+            "\r\n{RUN_KEY}\r\n    {name}    REG_SZ    C:\\x.exe\r\n"
+        ));
+        t.runner.answer("reg", &["query", RUN_KEY], out.clone());
+        t.runner.answer("reg", &["query", RUN_KEY, "/v", name], out);
+    }
+
+    #[test]
+    fn a_run_value_of_the_person_stays() {
+        let mut t = host(Os::Windows);
+        run_value(&t, "odd-jobs");
+        assert_eq!(odd(&mut t, &["remove", "jobs"]), Exit::Failed);
+        assert_eq!(odd(&mut t, &["add", "jobs", "--", "x"]), Exit::Failed);
+        odd(&mut t, &["list"]);
+        assert!(t.output().contains("no command"), "{}", t.output());
+        let calls = t.runner.calls();
+        assert!(calls.iter().all(|c| c[1] == "query"), "{calls:?}");
+    }
+
+    #[test]
+    fn list_shows_the_run_value_of_odd() {
+        let mut t = host(Os::Windows);
+        odd(&mut t, &ARGS);
+        run_value(&t, "odd-sync");
+        t.out.clear();
+        odd(&mut t, &["list"]);
+        assert_eq!(t.output().trim(), "sync");
+    }
+
+    #[test]
+    fn remove_of_an_unknown_name_fails() {
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let mut t = host(os);
+            assert_eq!(odd(&mut t, &["remove", "typo"]), Exit::Failed);
+            assert!(!t.output().contains("no longer"), "{}", t.output());
+        }
+    }
+
+    #[test]
+    fn remove_says_why_the_host_refused() {
+        let mut t = host(Os::Windows);
+        odd(&mut t, &ARGS);
+        run_value(&t, "odd-sync");
+        let denied = Output::fail(1, "ERROR: Access is denied.");
+        t.runner.answer("reg", &["delete"], denied);
+        assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Failed);
+        assert!(t.output().contains("Access is denied"), "{}", t.output());
+
+        let mut t = host(Os::Linux);
+        odd(&mut t, &ARGS);
+        let disable = ["--user", "disable"];
+        t.runner
+            .answer("systemctl", &disable, Output::fail(1, "no bus"));
+        assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Done);
+        assert!(t.output().contains("until you log out"), "{}", t.output());
+        assert!(!unit_path(&t.ctx(), "sync").exists());
+    }
+
+    #[test]
+    fn undo_after_remove_has_only_the_other_commands() {
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let mut t = host(os);
+            odd(&mut t, &["add", "keep", "--", "/bin/keep"]);
+            let one = state::steps(&t.ctx(), NAME).unwrap();
+            odd(&mut t, &ARGS);
+            if os == Os::Windows {
+                run_value(&t, "odd-sync");
+            }
+            assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Done);
+            assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), one);
+            if os == Os::Windows {
+                run_value(&t, "odd-keep");
+            }
+            assert_eq!(odd(&mut t, &["remove", "keep"]), Exit::Done);
+            t.out.clear();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+            assert!(t.output().contains("no recorded change"));
+        }
+    }
+
+    #[test]
+    fn a_second_add_starts_the_new_command() {
+        let changes = |t: &TestCtx| -> Vec<String> {
+            let calls = t.runner.calls();
+            let last = |c: &Vec<String>| match c[0].as_str() {
+                "launchctl" => c[1].clone(),
+                _ => c[2].clone(),
+            };
+            calls.iter().map(last).filter(|c| c != "list").collect()
+        };
+        let mut t = host(Os::MacOs);
+        odd(&mut t, &["add", "sync", "--", "/bin/a"]);
+        odd(&mut t, &["add", "sync", "--", "/bin/b"]);
+        assert_eq!(changes(&t), ["load", "unload", "load"]);
+
+        let mut t = host(Os::Linux);
+        odd(&mut t, &["add", "sync", "--", "/bin/a"]);
+        assert_eq!(changes(&t), ["daemon-reload", "enable"]);
+        odd(&mut t, &["add", "sync", "--", "/bin/b"]);
+        assert_eq!(changes(&t)[2..], ["daemon-reload", "enable", "restart"]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!unit_path(&t.ctx(), "sync").exists());
+    }
+
+    #[test]
+    fn a_launch_agent_that_does_not_load_is_a_failure() {
+        let mut t = host(Os::MacOs);
+        let gone = Output::fail(113, "Could not find service");
+        t.runner.answer("launchctl", &["list"], gone);
+        assert_eq!(odd(&mut t, &ARGS), Exit::Failed);
+        assert!(!t.output().contains("runs now"), "{}", t.output());
+    }
+
+    #[test]
+    fn undo_keeps_a_run_value_that_changed_later() {
+        let mut t = host(Os::Windows);
+        // The value is not there, and then it is.
+        let read = ["query", RUN_KEY, "/v", "odd-sync"];
+        t.runner
+            .effect("reg", |args| assert_ne!(args.get(1), Some(&"HKLM")));
+        run_value(&t, "odd-sync");
+        for _ in 0..3 {
+            t.runner
+                .answer_once("reg", &read, Output::fail(1, "not found"));
+        }
+        assert_eq!(odd(&mut t, &ARGS), Exit::Done);
+        let mine = Output::ok("\r\n    odd-sync    REG_SZ    C:\\mine.exe\r\n");
+        t.runner.answer("reg", &read, mine);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c[1] == "delete"));
+    }
+
+    #[test]
+    fn a_relative_path_is_refused() {
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let mut t = host(os);
+            let args = ["add", "x", "--", "./sync.sh"];
+            assert_eq!(odd(&mut t, &args), Exit::Failed);
+            assert!(t.output().contains("full path"), "{}", t.output());
+        }
+        let mut t = host(Os::Windows);
+        let args = ["add", "x", "--", r"C:\tools\sync.exe"];
+        assert_eq!(odd(&mut t, &args), Exit::Done);
+    }
+
+    #[test]
+    fn under_sudo_it_changes_nothing() {
+        for os in [Os::MacOs, Os::Linux] {
+            let mut t = host(os);
+            t.env.insert("SUDO_USER".into(), "you".into());
+            assert_eq!(odd(&mut t, &ARGS), Exit::Usage);
+            assert_eq!(odd(&mut t, &["remove", "sync"]), Exit::Usage);
+            assert!(t.runner.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_record_of_an_older_version_still_undoes() {
+        let mut t = host(Os::Windows);
+        run_value(&t, "odd-sync");
+        let old = serde_json::json!({ "steps": [
+            { "kind": "run", "program": "reg",
+              "args": ["delete", RUN_KEY, "/v", "odd-sync", "/f"] },
+        ]});
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        std::fs::write(t.state_dir().join("autostart.json"), old.to_string()).unwrap();
+        assert_eq!(odd(&mut t, &["list"]), Exit::Done);
+        assert!(t.output().contains("sync"), "{}", t.output());
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(t.runner.calls().iter().any(|c| c[1] == "delete"));
     }
 }

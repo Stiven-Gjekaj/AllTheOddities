@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
@@ -35,12 +35,14 @@ impl Oddity for CachePurge {
             Arg::new("all")
                 .long("all")
                 .action(ArgAction::SetTrue)
+                .conflicts_with_all(["only", "list"])
                 .help("Delete each cache, with no question"),
         )
         .arg(
             Arg::new("only")
                 .long("only")
                 .action(ArgAction::Append)
+                .conflicts_with("list")
                 .help("Delete this cache. Give it again for more"),
         )
     }
@@ -48,17 +50,45 @@ impl Oddity for CachePurge {
         false
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
-        let caches = existing(ctx);
-        if caches.is_empty() {
-            ctx.say("odd found no cache of a developer tool.");
-            return Ok(Exit::Done);
-        }
+        let mut caches = known(ctx);
         let only: Vec<String> = m
             .get_many::<String>("only")
             .map(|v| v.cloned().collect())
             .unwrap_or_default();
+        for name in &only {
+            let Some((_, path)) = caches.iter().find(|(n, _)| n == name) else {
+                let names: Vec<&str> = caches.iter().map(|(n, _)| *n).collect();
+                ctx.say(&format!(
+                    "{name} is not a cache that odd knows on {}. The caches are: {}.",
+                    ctx.host.os,
+                    names.join(", ")
+                ));
+                return Ok(Exit::Usage);
+            };
+            if !path.is_dir() {
+                ctx.say(&format!("{name} has no cache in {}.", path.display()));
+            }
+        }
+        caches.retain(|(name, path)| {
+            path.is_dir() && (only.is_empty() || only.iter().any(|n| n == name))
+        });
+        if caches.is_empty() {
+            if only.is_empty() {
+                ctx.say("odd found no cache of a developer tool.");
+            }
+            return Ok(Exit::Done);
+        }
         let mut freed = 0;
+        let mut failed = false;
         for (name, path) in &caches {
+            if let Ok(target) = std::fs::read_link(path) {
+                ctx.say(&format!(
+                    "{name:9} {} is a link to {}. odd does not delete it.",
+                    path.display(),
+                    target.display()
+                ));
+                continue;
+            }
             let (bytes, files) = size(path);
             let line = format!(
                 "{name:9} {:>9}  {files:>7} files  {}",
@@ -69,17 +99,33 @@ impl Oddity for CachePurge {
                 ctx.say(&line);
                 continue;
             }
-            let take = if m.get_flag("all") {
-                true
-            } else if !only.is_empty() {
-                only.contains(&(*name).to_owned())
-            } else {
-                ctx.ask.yes_no(&format!("Delete {line}?"), false)
+            let take = m.get_flag("all")
+                || !only.is_empty()
+                || ctx.ask.yes_no(&format!("Delete {line}?"), false);
+            if !take {
+                continue;
+            }
+            let shared = *name == "pnpm";
+            let result = match shared {
+                true => prune_pnpm(ctx, path),
+                false => ctx.remove_dir(path),
             };
-            if take {
-                ctx.remove_dir(path)?;
-                ctx.done(&format!("Deleted {name}: {}", human(bytes)));
-                freed += bytes;
+            let gone = match (ctx.dry_run, shared) {
+                (true, true) => 0,
+                (true, false) => bytes,
+                _ => bytes.saturating_sub(size(path).0),
+            };
+            freed += gone;
+            match result {
+                Ok(()) if shared => ctx.done(&format!(
+                    "Deleted {} of pnpm. The other packages can be in use.",
+                    human(gone)
+                )),
+                Ok(()) => ctx.done(&format!("Deleted {name}: {}", human(gone))),
+                Err(e) => {
+                    failed = true;
+                    ctx.say(&format!("odd did not delete all of {name}: {e:#}"));
+                }
             }
         }
         if ctx.dry_run {
@@ -90,51 +136,80 @@ impl Oddity for CachePurge {
                 human(freed)
             ));
         }
-        Ok(Exit::Done)
+        Ok(if failed { Exit::Failed } else { Exit::Done })
     }
 }
 
-/// The caches of this host, by name, and the ones that exist.
-fn existing(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
+/// Deletes the packages that nothing uses from the store of pnpm. The global
+/// tools and some projects have links into the store, so it is more than a
+/// cache, and only pnpm knows which packages are in use.
+fn prune_pnpm(ctx: &mut Ctx<'_>, store: &Path) -> Result<()> {
+    if !ctx.runner.on_path("pnpm") {
+        bail!("only pnpm can tell which packages are in use, and it is not on PATH");
+    }
+    let store = store.to_string_lossy();
+    let prune = ["store", "prune", "--store-dir", &store];
+    let out = match ctx.host.os {
+        // On Windows, pnpm can be a .cmd file.
+        Os::Windows => ctx.change("cmd", &[&["/c", "pnpm"], &prune[..]].concat())?,
+        _ => ctx.change("pnpm", &prune)?,
+    };
+    if !out.success() {
+        bail!("pnpm store prune failed: {}", out.reason());
+    }
+    Ok(())
+}
+
+/// The caches of this host, by name. Not each one exists.
+fn known(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
     let h = |rel: &str| ctx.home.join(rel);
+    // A tool ignores a relative path in these variables, or starts it in the
+    // folder of a project.
+    let moved = |name: &str, usual: PathBuf| match ctx.env.get(name).map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => usual,
+    };
+    let npm = |usual| moved("npm_config_cache", usual).join("_cacache");
+    let cargo = moved("CARGO_HOME", h(".cargo")).join("registry/cache");
+    let gradle = moved("GRADLE_USER_HOME", h(".gradle")).join("caches");
+    let cache = moved("XDG_CACHE_HOME", h(".cache"));
     let local = ctx
         .env
         .get("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.home.join("AppData").join("Local"));
     let l = |rel: &str| local.join(rel);
-    let list: Vec<(&'static str, PathBuf)> = match ctx.host.os {
+    match ctx.host.os {
         Os::MacOs => vec![
-            ("npm", h(".npm/_cacache")),
+            ("npm", npm(h(".npm"))),
             ("pnpm", h("Library/pnpm/store")),
             ("yarn", h("Library/Caches/Yarn")),
             ("pip", h("Library/Caches/pip")),
-            ("cargo", h(".cargo/registry/cache")),
+            ("cargo", cargo),
             ("go", h("Library/Caches/go-build")),
-            ("gradle", h(".gradle/caches")),
+            ("gradle", gradle),
             ("xcode", h("Library/Developer/Xcode/DerivedData")),
             ("homebrew", h("Library/Caches/Homebrew")),
         ],
         Os::Linux => vec![
-            ("npm", h(".npm/_cacache")),
+            ("npm", npm(h(".npm"))),
             ("pnpm", h(".local/share/pnpm/store")),
-            ("yarn", h(".cache/yarn")),
-            ("pip", h(".cache/pip")),
-            ("cargo", h(".cargo/registry/cache")),
-            ("go", h(".cache/go-build")),
-            ("gradle", h(".gradle/caches")),
+            ("yarn", cache.join("yarn")),
+            ("pip", cache.join("pip")),
+            ("cargo", cargo),
+            ("go", cache.join("go-build")),
+            ("gradle", gradle),
         ],
         Os::Windows => vec![
-            ("npm", l("npm-cache/_cacache")),
+            ("npm", npm(l("npm-cache"))),
             ("pnpm", l("pnpm/store")),
             ("yarn", l("Yarn/Cache")),
             ("pip", l("pip/Cache")),
-            ("cargo", h(".cargo/registry/cache")),
+            ("cargo", cargo),
             ("go", l("go-build")),
-            ("gradle", h(".gradle/caches")),
+            ("gradle", gradle),
         ],
-    };
-    list.into_iter().filter(|(_, p)| p.is_dir()).collect()
+    }
 }
 
 /// The bytes and the number of files under a folder. A link counts as
@@ -180,6 +255,7 @@ mod tests {
     use super::*;
     use crate::host::Os;
     use crate::oddity::dispatch;
+    use crate::run::Output;
     use crate::testing::TestCtx;
 
     fn odd(t: &mut TestCtx, args: &[&str]) -> Exit {
@@ -292,5 +368,136 @@ mod tests {
         let out = t.output();
         assert!(!out.contains("Deleted") && !out.contains("Freed"), "{out}");
         assert!(out.contains("would free 10 B"), "{out}");
+    }
+
+    #[test]
+    fn options_that_disagree_delete_nothing() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = fill(&t, ".npm/_cacache", 10);
+        for args in [
+            ["--all", "--only", "npm"].as_slice(),
+            &["--all", "--list"],
+            &["--list", "--only", "npm"],
+        ] {
+            assert_eq!(odd(&mut t, args), Exit::Usage, "{args:?}");
+        }
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn a_name_that_is_not_known_exits_2() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = fill(&t, ".npm/_cacache", 10);
+        let args = ["--only", "npm", "--only", "nmp"];
+        assert_eq!(odd(&mut t, &args), Exit::Usage);
+        assert!(a.exists());
+        assert!(t.output().contains("npm, pnpm"), "{}", t.output());
+    }
+
+    #[test]
+    fn a_known_name_with_no_cache_is_no_error() {
+        let mut t = TestCtx::new(Os::Linux);
+        assert_eq!(odd(&mut t, &["--only", "pip"]), Exit::Done);
+        assert!(t.output().contains("pip has no cache"), "{}", t.output());
+        assert!(!t.output().contains("Freed"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_that_fails_does_not_stop_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = TestCtx::new(Os::Linux);
+        let npm = fill(&t, ".npm/_cacache", 10);
+        let pip = fill(&t, ".cache/pip", 20);
+        let mode = |m| {
+            let m = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(npm.join("x"), m).unwrap();
+        };
+        mode(0o555);
+        // Root can delete the file, so root cannot run this test.
+        if std::fs::write(npm.join("x/probe"), "").is_ok() {
+            return;
+        }
+        let exit = odd(&mut t, &["--all"]);
+        mode(0o755);
+        assert_eq!(exit, Exit::Failed);
+        assert!(!pip.exists() && npm.join("x/blob").exists());
+        let out = t.output();
+        assert!(out.contains("not delete all of npm"), "{out}");
+        assert!(out.contains("Freed 20 B"), "{out}");
+    }
+
+    #[test]
+    fn pnpm_deletes_only_what_nothing_uses() {
+        let mut t = TestCtx::new(Os::Linux);
+        let store = fill(&t, ".local/share/pnpm/store", 10);
+        std::fs::write(store.join("old"), [1; 30]).unwrap();
+        t.runner.with_path(&["pnpm"]);
+        t.runner.answer("pnpm", &["store", "prune"], Output::ok(""));
+        let old = store.join("old");
+        t.runner
+            .effect("pnpm", move |_| std::fs::remove_file(&old).unwrap());
+        assert_eq!(odd(&mut t, &["--all", "--dry-run"]), Exit::Done);
+        assert!(t.output().contains("would run: pnpm store prune"));
+        assert!(t.runner.calls().is_empty());
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Done);
+        assert!(store.join("x/blob").exists());
+        assert!(t.output().contains("Freed 30 B"), "{}", t.output());
+        let dir = store.to_string_lossy().into_owned();
+        assert_eq!(t.runner.calls()[0][3..], ["--store-dir".into(), dir]);
+    }
+
+    #[test]
+    fn with_no_pnpm_its_store_stays() {
+        let mut t = TestCtx::new(Os::Linux);
+        let store = fill(&t, ".local/share/pnpm/store", 10);
+        let pip = fill(&t, ".cache/pip", 20);
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Failed);
+        assert!(store.join("x/blob").exists() && !pip.exists());
+        assert!(t.output().contains("not on PATH"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_that_is_a_link_stays() {
+        let mut t = TestCtx::new(Os::Linux);
+        let big = fill(&t, "big", 5000);
+        let link = t.home().join(".cache/pip");
+        std::fs::create_dir_all(t.home().join(".cache")).unwrap();
+        std::os::unix::fs::symlink(&big, &link).unwrap();
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Done);
+        assert!(link.is_dir() && big.join("x/blob").exists());
+        let out = t.output();
+        assert!(out.contains("is a link to"), "{out}");
+        assert!(out.contains("Freed 0 B"), "{out}");
+    }
+
+    #[test]
+    fn a_variable_moves_a_cache() {
+        let mut t = TestCtx::new(Os::Linux);
+        let usual = fill(&t, ".cache/pip", 10);
+        for (name, dir) in [
+            ("XDG_CACHE_HOME", "c"),
+            ("CARGO_HOME", "r"),
+            ("GRADLE_USER_HOME", "g"),
+            ("npm_config_cache", "n"),
+        ] {
+            let dir = t.home().join(dir).to_string_lossy().into_owned();
+            t.env.insert(name.into(), dir);
+        }
+        let moved = [
+            fill(&t, "c/pip", 1),
+            fill(&t, "r/registry/cache", 1),
+            fill(&t, "g/caches", 1),
+            fill(&t, "n/_cacache", 1),
+        ];
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Done);
+        assert!(moved.iter().all(|dir| !dir.exists()), "{}", t.output());
+        assert!(usual.exists());
+
+        // A relative path is not a place that odd knows.
+        t.env.insert("XDG_CACHE_HOME".into(), "c".into());
+        assert_eq!(odd(&mut t, &["--only", "pip"]), Exit::Done);
+        assert!(!usual.exists());
     }
 }

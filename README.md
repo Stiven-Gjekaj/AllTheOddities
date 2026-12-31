@@ -64,8 +64,9 @@ on three systems with three different answers.
 
 - `--dry-run` prints each step and each command, and changes nothing.
 - It stops before the first change when a step needs an administrator.
-- It never puts a secret on a command line, in a file of its own, or in
-  its output.
+- It never puts a secret on a command line, or in its output when you did not
+  ask for it. The record of undo can hold the old text of a settings file,
+  and only you can read it.
 - No test touches the real system of the person who runs it.
 
 </td>
@@ -91,7 +92,15 @@ irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.
 The installer finds your system and your processor, downloads the binary of
 the latest release, and checks it against `SHA256SUMS`. A binary that does not
 match stops the install. Then it puts `odd` in `~/.local/bin`, or in
-`%LOCALAPPDATA%\Programs\odd`, and adds that directory to your PATH.
+`%LOCALAPPDATA%\Programs\odd`, and adds that directory to your PATH. An `odd`
+that does not run on your computer does not replace the old one.
+
+On Linux, `sudo` does not look in `~/.local/bin`. So where this page says
+`sudo odd`, write the path there:
+
+```bash
+sudo ~/.local/bin/odd hostname studio
+```
 
 ### With a package manager
 
@@ -230,7 +239,9 @@ odd changed start               # then run the installer
 odd changed show                # what is new, gone and changed
 ```
 
-Each one takes `--dry-run` and `--undo`.
+Each one takes `--dry-run`. Each one takes `--undo` too, except `odd apps`,
+`odd cache-purge`, `odd expose`, `odd share` and `odd wifi-pass`, which record
+no change.
 
 ---
 
@@ -242,7 +253,7 @@ Each oddity takes these flags:
 | :-- | :-- |
 | `--yes` | Takes the default of each question, and asks nothing |
 | `--dry-run` | Prints each step and each command, and changes nothing |
-| `--undo` | Reverts the changes that the runs of this oddity recorded |
+| `--undo` | Reverts the changes that the runs of this oddity recorded. An oddity that records no change refuses it with exit code 2. |
 
 `odd list --json` prints each oddity with its `name`, `label`, `hosts` and
 `summary`.

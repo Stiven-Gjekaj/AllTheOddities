@@ -12,6 +12,11 @@
 
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$OddArgs)
 
+# With irm | iex, this text runs in the window of the person. The block keeps
+# the settings, the function and the variables away from that window.
+& {
+param([string[]]$OddArgs)
+
 # Downloads odd into $dir and checks it. Gives the path, or $null when the
 # checksum does not match. It writes nothing else to the output, so the
 # caller gets the path only.
@@ -26,7 +31,11 @@ function Get-Odd([string]$dir) {
     else { $base = "$repo/releases/latest/download" }
 
     $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    $arch = if ($cpu -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+    $arch = switch ($cpu) { 'ARM64' { 'aarch64' } 'AMD64' { 'x86_64' } }
+    if (-not $arch) {
+        Write-Host "odd has no build for the processor $cpu. Nothing is installed."
+        return $null
+    }
     $file = "odd-$arch-pc-windows-msvc.exe"
 
     $exe = Join-Path $dir 'odd.exe'
@@ -47,6 +56,7 @@ function Get-Odd([string]$dir) {
 
 $ErrorActionPreference = 'Stop'
 $code = 0
+$new = $null
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('odd-' + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
@@ -56,22 +66,45 @@ try {
     } elseif ($OddArgs.Count -gt 0) {
         & $exe @OddArgs
         $code = $LASTEXITCODE
+        # 3: odd needs an administrator. This odd is gone after the run, so the
+        # line that it prints cannot work.
+        if ($code -eq 3) {
+            $quoted = $OddArgs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
+            Write-Host 'odd is not installed, so use this line in the PowerShell that runs as administrator:'
+            Write-Host "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.ps1))) $($quoted -join ' ')"
+        }
     } else {
         $dir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'odd'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $target = Join-Path $dir 'odd.exe'
-        Move-Item -Force $exe $target
-        Write-Host "odd is in $target."
-        if (-not $env:ODD_NO_PATH) {
-            & $target path add $dir --yes
-            if ($LASTEXITCODE -ne 0) { Write-Host "Add $dir to PATH to run odd from any directory." }
+        # Try the new odd before it takes the place of the old one.
+        $new = Join-Path $dir 'odd.new.exe'
+        Copy-Item -Force $exe $new
+        $global:LASTEXITCODE = 0
+        $runs = $true
+        try { & $new --version | Out-Null } catch { $runs = $false }
+        if (Test-Path -PathType Container $target) {
+            Write-Host "$target is a folder. Move it, and run the installer again."
+            $code = 1
+        } elseif (-not $runs -or $LASTEXITCODE) {
+            Write-Host 'The new odd does not run on this computer. Nothing is installed.'
+            $code = 1
+        } else {
+            Move-Item -Force $new $target
+            Write-Host "odd is in $target."
+            if (-not $env:ODD_NO_PATH) {
+                & $target path add $dir --yes
+                if ($LASTEXITCODE -ne 0) { Write-Host "Add $dir to PATH to run odd from any directory." }
+            }
+            & $target --version
         }
-        & $target --version
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    if ($new) { Remove-Item -Force $new -ErrorAction SilentlyContinue }
 }
 
 # With irm | iex, exit would close the window of the person. So exit only
 # when the script runs as a file.
 if ($PSCommandPath) { exit $code }
+} $OddArgs
