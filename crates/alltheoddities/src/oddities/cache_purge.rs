@@ -35,12 +35,14 @@ impl Oddity for CachePurge {
             Arg::new("all")
                 .long("all")
                 .action(ArgAction::SetTrue)
+                .conflicts_with_all(["only", "list"])
                 .help("Delete each cache, with no question"),
         )
         .arg(
             Arg::new("only")
                 .long("only")
                 .action(ArgAction::Append)
+                .conflicts_with("list")
                 .help("Delete this cache. Give it again for more"),
         )
     }
@@ -292,5 +294,19 @@ mod tests {
         let out = t.output();
         assert!(!out.contains("Deleted") && !out.contains("Freed"), "{out}");
         assert!(out.contains("would free 10 B"), "{out}");
+    }
+
+    #[test]
+    fn options_that_disagree_delete_nothing() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = fill(&t, ".npm/_cacache", 10);
+        for args in [
+            ["--all", "--only", "npm"].as_slice(),
+            &["--all", "--list"],
+            &["--list", "--only", "npm"],
+        ] {
+            assert_eq!(odd(&mut t, args), Exit::Usage, "{args:?}");
+        }
+        assert!(a.exists());
     }
 }
