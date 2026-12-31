@@ -15,8 +15,24 @@ use crate::state::{self, Undo};
 const NAME: &str = "devcert";
 const CA_NAME: &str = "odd devcert CA";
 const MAC_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
-const DEBIAN_ANCHOR: &str = "/usr/local/share/ca-certificates/odd-devcert.crt";
-const FEDORA_ANCHOR: &str = "/etc/pki/ca-trust/source/anchors/odd-devcert.pem";
+/// The folders where a Linux keeps the authorities of its owner, the command
+/// that reads each one, and the ending of the file. openSUSE and Debian have
+/// the same command, and so do Arch and Fedora, so the folder that exists
+/// tells which system this is. The order is openSUSE, Arch, Fedora, Debian.
+const ANCHORS: [(&str, &str, &str); 4] = [
+    ("/etc/pki/trust/anchors", "update-ca-certificates", "pem"),
+    (
+        "/etc/ca-certificates/trust-source/anchors",
+        "update-ca-trust",
+        "pem",
+    ),
+    ("/etc/pki/ca-trust/source/anchors", "update-ca-trust", "pem"),
+    (
+        "/usr/local/share/ca-certificates",
+        "update-ca-certificates",
+        "crt",
+    ),
+];
 const GIT_OPENSSL: &str = r"C:\Program Files\Git\usr\bin\openssl.exe";
 
 /// `odd devcert`.
@@ -273,16 +289,22 @@ fn trust(ctx: &mut Ctx<'_>, ca_pem: &str) -> Result<()> {
             run_ok(ctx, "certutil", &["-user", "-addstore", "Root", ca_pem])?;
         }
         Os::Linux => {
-            let (anchor, update) = if ctx.runner.on_path("update-ca-certificates") {
-                (DEBIAN_ANCHOR, "update-ca-certificates")
-            } else if ctx.runner.on_path("update-ca-trust") {
-                (FEDORA_ANCHOR, "update-ca-trust")
-            } else {
+            let usable: Vec<_> = ANCHORS
+                .into_iter()
+                .filter(|(_, update, _)| ctx.runner.on_path(update))
+                .collect();
+            // The folder of Debian and Fedora can be missing on a small system.
+            let Some((folder, update, ending)) = usable
+                .iter()
+                .find(|(folder, ..)| ctx.sys_path(folder).is_dir())
+                .or(usable.last())
+                .copied()
+            else {
                 bail!(
                     "odd does not know how this Linux trusts an authority. Add {ca_pem} to its store by hand"
                 );
             };
-            let path = ctx.sys_path(anchor);
+            let path = ctx.sys_path(folder).join(format!("odd-devcert.{ending}"));
             let text = if ctx.dry_run {
                 String::new()
             } else {
@@ -290,7 +312,7 @@ fn trust(ctx: &mut Ctx<'_>, ca_pem: &str) -> Result<()> {
             };
             // Undo runs newest first: it removes the file, then updates.
             undo_run(ctx, update, &[])?;
-            let before = std::fs::read_to_string(&path).ok();
+            let before = state::read_text(&path)?;
             state::record(
                 ctx,
                 NAME,
@@ -433,6 +455,29 @@ mod tests {
             f.sys("/etc/pki/ca-trust/source/anchors/odd-devcert.pem")
                 .exists()
         );
+    }
+
+    #[test]
+    fn linux_trusts_in_the_folder_that_the_system_reads() {
+        for (tool, folder) in [
+            ("update-ca-certificates", "/etc/pki/trust/anchors"),
+            (
+                "update-ca-trust",
+                "/etc/ca-certificates/trust-source/anchors",
+            ),
+        ] {
+            let mut t = TestCtx::new(Os::Linux);
+            t.runner.with_path(&["openssl", tool]);
+            t.runner.answer("openssl", &[], Output::ok(""));
+            t.runner.answer(tool, &[], Output::ok(""));
+            with_ca(&mut t);
+            std::fs::create_dir_all(t.sys(folder)).unwrap();
+            assert_eq!(odd(&mut t, &[]), Exit::Done);
+            let file = t.sys(folder).join("odd-devcert.pem");
+            assert!(file.exists(), "{tool}: {}", t.output());
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+            assert!(!file.exists());
+        }
     }
 
     #[test]
