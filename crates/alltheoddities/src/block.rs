@@ -44,11 +44,15 @@ impl Lines {
         text
     }
 
-    /// The first and the last line of the block, both markers included.
+    /// The first and the last line of the block, both markers included. The
+    /// start is the last start marker before the end marker: a start marker
+    /// that lost its end is not a block, and the lines below it can be lines
+    /// of the person.
     fn find(&self, name: &str, comment: &str) -> Option<(usize, usize)> {
         let (open, close) = markers(name, comment);
-        let start = self.lines.iter().position(|l| l.trim() == open)?;
-        let end = self.lines[start..].iter().position(|l| l.trim() == close)? + start;
+        let first = self.lines.iter().position(|l| l.trim() == open)?;
+        let end = self.lines[first..].iter().position(|l| l.trim() == close)? + first;
+        let start = self.lines[..end].iter().rposition(|l| l.trim() == open)?;
         Some((start, end))
     }
 
@@ -219,6 +223,18 @@ mod tests {
     fn inserts_at_the_end_when_nothing_matches() {
         let out = upsert_before("Port 22\n", "x", "y", "#", &|_: &str| false);
         assert_eq!(out, upsert("Port 22\n", "x", "y", "#"));
+    }
+
+    #[test]
+    fn a_block_with_no_end_marker_keeps_the_lines_below_it() {
+        let cut = upsert("a\n", "x", "one", "#").replace("# <<< odd x <<<\n", "mine\n");
+        let two = upsert(&cut, "x", "two", "#");
+        let three = upsert(&two, "x", "three", "#");
+        assert!(
+            three.contains("mine\n") && !three.contains("two"),
+            "{three}"
+        );
+        assert_eq!(remove(&three, "x", "#"), cut);
     }
 }
 
