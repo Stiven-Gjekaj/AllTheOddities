@@ -33,6 +33,8 @@ const ANCHORS: [(&str, &str, &str); 4] = [
         "crt",
     ),
 ];
+/// The undo step of macOS. Its argument is the fingerprint of the authority.
+const UNTRUST: &str = "remove the trust in the authority";
 const GIT_OPENSSL: &str = r"C:\Program Files\Git\usr\bin\openssl.exe";
 
 /// `odd devcert`.
@@ -67,6 +69,7 @@ impl Oddity for Devcert {
         let dir = dir(ctx);
         let was_open = dir.join("ca.key").exists() && is_open(&dir);
         ctx.make_private_dir(&dir)?;
+        let had_ca = has_ca(&dir);
         let made = make_files(ctx, &openssl, &dir, &names);
         // Under sudo, openssl wrote the files as root, and a key that only
         // root can read is of no use to the server of the person.
@@ -81,12 +84,21 @@ impl Oddity for Devcert {
             ));
         }
         let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        if ctx.host.os == Os::MacOs {
+            record_mac(ctx, &openssl, &p("ca.pem"), had_ca)?;
+        }
         trust(ctx, &p("ca.pem"))?;
         ctx.say("Use these files in your server:");
         ctx.say(&format!("  certificate: {}", p("localhost.pem")));
         ctx.say(&format!("  key:         {}", p("localhost.key")));
         ctx.say("Firefox has its own store of authorities. Import ca.pem there, or turn on security.enterprise_roots.enabled.");
         Ok(Exit::Done)
+    }
+    fn undo_call(&self, action: &str, arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        if action != UNTRUST {
+            bail!("odd devcert has no undo step {action} {arg}");
+        }
+        untrust_mac(ctx, arg)
     }
 }
 
@@ -103,12 +115,17 @@ fn is_open(_dir: &Path) -> bool {
     false
 }
 
+/// True when the folder has an authority with its key.
+fn has_ca(dir: &Path) -> bool {
+    let full = |f: &str| std::fs::metadata(dir.join(f)).is_ok_and(|m| m.len() > 0);
+    full("ca.pem") && full("ca.key")
+}
+
 /// Makes the authority when it is not there, and a new certificate.
 fn make_files(ctx: &mut Ctx<'_>, openssl: &str, dir: &Path, names: &[String]) -> Result<()> {
     let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
     let (ca_key, ca_pem) = (p("ca.key"), p("ca.pem"));
-    let full = |f: &str| std::fs::metadata(dir.join(f)).is_ok_and(|m| m.len() > 0);
-    if !(full("ca.pem") && full("ca.key")) {
+    if !has_ca(dir) {
         // Some versions of openssl let each user read a new key. They keep
         // the mode of a file that exists.
         ctx.write_private(&dir.join("ca.key"), "")?;
@@ -261,14 +278,83 @@ fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     state::record(ctx, NAME, step)
 }
 
+/// The SHA-1 fingerprint of a certificate, in the form that `security` uses.
+fn fingerprint(ctx: &Ctx<'_>, openssl: &str, pem: &str) -> Result<String> {
+    let args = ["x509", "-in", pem, "-noout", "-fingerprint", "-sha1"];
+    let out = ctx.query(openssl, &args)?;
+    // The answer is `SHA1 Fingerprint=AA:BB:...`.
+    let hash: String = out
+        .stdout
+        .trim()
+        .rsplit('=')
+        .next()
+        .unwrap_or_default()
+        .replace(':', "")
+        .to_uppercase();
+    if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("openssl gave no fingerprint of {pem}: {}", out.reason());
+    }
+    Ok(hash)
+}
+
+/// Records the undo step of macOS. `had_ca` tells that the authority is from
+/// an earlier run.
+fn record_mac(ctx: &mut Ctx<'_>, openssl: &str, ca_pem: &str, had_ca: bool) -> Result<()> {
+    if ctx.dry_run {
+        return Ok(());
+    }
+    let step = Undo::Call {
+        action: UNTRUST.into(),
+        arg: fingerprint(ctx, openssl, ca_pem)?,
+    };
+    state::record(ctx, NAME, step)?;
+    if had_ca {
+        // An older odd recorded a step that finds this authority by its name.
+        state::forget(ctx, NAME, &|s| {
+            matches!(s, Undo::Run { program, args }
+                if program == "security" && args.iter().any(|a| a == "-c"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Removes one authority of odd from macOS, with its trust settings.
+fn untrust_mac(ctx: &mut Ctx<'_>, hash: &str) -> Result<()> {
+    let args = ["find-certificate", "-a", "-Z", "-c", CA_NAME, MAC_KEYCHAIN];
+    let found = ctx.query("security", &args)?;
+    // 44 means that the keychain has no such certificate.
+    if matches!(found.status, 0 | 44) && !found.stdout.contains(hash) {
+        return Ok(());
+    }
+    // The settings are apart from the certificate, and macOS finds them only
+    // with a file of the certificate.
+    let pem = dir(ctx).join("ca.pem").to_string_lossy().into_owned();
+    let same = openssl(ctx)
+        .and_then(|openssl| fingerprint(ctx, &openssl, &pem))
+        .is_ok_and(|now| now == hash);
+    if same {
+        let out = ctx.change("security", &["remove-trusted-cert", "-d", &pem])?;
+        if !out.success() {
+            let why = out.reason();
+            ctx.say(&format!(
+                "macOS did not remove the trust settings of {CA_NAME}: {why}"
+            ));
+        }
+    } else {
+        ctx.say(&format!(
+            "{pem} is not the authority that odd removes now, so its trust settings can stay in macOS."
+        ));
+    }
+    run_ok(
+        ctx,
+        "security",
+        &["delete-certificate", "-Z", hash, MAC_KEYCHAIN],
+    )
+}
+
 fn trust(ctx: &mut Ctx<'_>, ca_pem: &str) -> Result<()> {
     match ctx.host.os {
         Os::MacOs => {
-            undo_run(
-                ctx,
-                "security",
-                &["delete-certificate", "-c", CA_NAME, MAC_KEYCHAIN],
-            )?;
             run_ok(
                 ctx,
                 "security",
@@ -359,7 +445,29 @@ mod tests {
         ] {
             t.runner.answer(p, &[], Output::ok(""));
         }
+        t.runner
+            .answer("openssl", &["x509", "-in"], Output::ok(PRINT));
+        t.runner
+            .answer("security", &["find-certificate"], keychain(&[HASH]));
         t
+    }
+
+    const HASH: &str = "68DA0C03287A4B014ED7C580F72123FB740FDE00";
+    const PRINT: &str =
+        "SHA1 Fingerprint=68:DA:0C:03:28:7A:4B:01:4E:D7:C5:80:F7:21:23:FB:74:0F:DE:00\n";
+
+    /// The answer of `find-certificate -a -Z`.
+    fn keychain(hashes: &[&str]) -> Output {
+        let lines = hashes.iter().map(|h| format!("SHA-1 hash: {h}\n"));
+        Output::ok(&lines.collect::<String>())
+    }
+
+    fn changes(t: &TestCtx) -> Vec<Vec<String>> {
+        let read = ["find-certificate"];
+        let calls = t.runner.calls().into_iter();
+        calls
+            .filter(|c| c[0] == "security" && !read.contains(&c[1].as_str()))
+            .collect()
     }
 
     /// The fake openssl writes no file, so a test that needs ca.pem makes it.
@@ -426,6 +534,99 @@ mod tests {
         assert_eq!(
             call[1..6],
             ["add-trusted-cert", "-d", "-r", "trustRoot", "-k"]
+        );
+    }
+
+    #[test]
+    fn macos_undo_removes_the_authority_of_odd_with_its_trust() {
+        let mut t = host(Os::MacOs);
+        odd(&mut t, &[]);
+        // Another certificate has the same name.
+        let two = keychain(&["0000000000000000000000000000000000000000", HASH]);
+        t.runner.answer("security", &["find-certificate"], two);
+        let before = changes(&t).len();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let pem = super::dir(&t.ctx()).join("ca.pem");
+        let calls = changes(&t).split_off(before);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0][1..],
+            ["remove-trusted-cert", "-d", pem.to_str().unwrap()]
+        );
+        assert_eq!(
+            calls[1][1..],
+            ["delete-certificate", "-Z", HASH, MAC_KEYCHAIN]
+        );
+    }
+
+    #[test]
+    fn macos_undo_is_done_when_the_person_removed_the_authority() {
+        let mut t = host(Os::MacOs);
+        odd(&mut t, &[]);
+        t.runner
+            .answer("security", &["find-certificate"], Output::ok(""));
+        let before = changes(&t).len();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(changes(&t).len(), before);
+    }
+
+    #[test]
+    fn macos_undo_does_not_touch_the_trust_of_another_authority() {
+        let mut t = host(Os::MacOs);
+        odd(&mut t, &[]);
+        let other = PRINT.replace("68:DA", "11:22");
+        t.runner
+            .answer("openssl", &["x509", "-in"], Output::ok(&other));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = changes(&t);
+        assert!(!calls.iter().any(|c| c[1] == "remove-trusted-cert"));
+        assert_eq!(
+            calls.last().unwrap()[1..4],
+            ["delete-certificate", "-Z", HASH]
+        );
+    }
+
+    /// The step that odd 2026.12.1 recorded.
+    fn old_step(t: &mut TestCtx) {
+        let args = ["delete-certificate", "-c", CA_NAME, MAC_KEYCHAIN];
+        undo_run(&mut t.ctx(), "security", &args).unwrap();
+    }
+
+    #[test]
+    fn macos_undo_works_with_an_old_record() {
+        let mut t = host(Os::MacOs);
+        old_step(&mut t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(
+            changes(&t).last().unwrap()[1..3],
+            ["delete-certificate", "-c"]
+        );
+    }
+
+    #[test]
+    fn macos_a_new_run_replaces_the_old_step_of_the_same_authority() {
+        let mut t = host(Os::MacOs);
+        with_ca(&mut t);
+        old_step(&mut t);
+        odd(&mut t, &[]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = changes(&t);
+        assert!(
+            !calls.iter().any(|c| c.contains(&"-c".to_owned())),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn macos_a_new_authority_keeps_the_old_step() {
+        let mut t = host(Os::MacOs);
+        old_step(&mut t);
+        odd(&mut t, &[]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = changes(&t);
+        assert!(
+            calls.iter().any(|c| c.contains(&"-c".to_owned())),
+            "{calls:?}"
         );
     }
 
