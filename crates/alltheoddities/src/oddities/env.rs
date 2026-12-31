@@ -78,7 +78,7 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
         if !ctx.dry_run {
             crate::winreg::broadcast_change();
         }
-        ctx.say(&format!("{name} is set for each new window."));
+        ctx.done(&format!("{name} is set for each new window."));
         return Ok(());
     }
     let shell = ctx.env.get("SHELL").cloned().unwrap_or_default();
@@ -98,7 +98,7 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
             }
             Ok(())
         })?;
-        ctx.say(&format!("{name} is set for each new fish shell."));
+        ctx.done(&format!("{name} is set for each new fish shell."));
         return Ok(());
     }
     if value.contains('\n') {
@@ -115,7 +115,7 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
         lines.push(line.clone());
         state::upsert_block(ctx, NAME, &file, NAME, &lines.join("\n"), &|_: &str| false)?;
     }
-    ctx.say(&format!("{name} is set for each new shell."));
+    ctx.done(&format!("{name} is set for each new shell."));
     Ok(())
 }
 
@@ -240,6 +240,14 @@ mod tests {
             "{}",
             profile(&t)
         );
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_the_variable_is_set() {
+        let mut t = unix();
+        odd(&mut t, &["set", "EDITOR", "nvim", "--dry-run"]);
+        assert!(t.output().contains("would write:"), "{}", t.output());
+        assert!(!t.output().contains("is set"), "{}", t.output());
     }
 
     #[test]

@@ -191,7 +191,7 @@ fn add(ctx: &mut Ctx<'_>, folder: &str, name: &str, email: &str, sign: bool) -> 
         .map(|(f, p)| format!("[includeIf \"{f}\"]\n\tpath = {}", quote(p)))
         .collect();
     state::upsert_block(ctx, NAME, &config, NAME, &body.join("\n"), &|_: &str| false)?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "Each repository under {folder} commits as {name} <{email}>."
     ));
     Ok(())
@@ -292,6 +292,16 @@ mod tests {
             "{config}"
         );
         assert!(canon.ends_with('/'));
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_does_not_say_that_it_did() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = folder(&t, "a");
+        let args = ["add", &a, "--name", "A", "--email", "a@x", "--dry-run"];
+        assert_eq!(odd(&mut t, &args), Exit::Done);
+        assert!(!t.home().join(".gitconfig-a").exists());
+        assert!(!t.output().contains("commits as"), "{}", t.output());
     }
 
     #[test]

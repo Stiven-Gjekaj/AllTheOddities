@@ -79,7 +79,7 @@ impl Oddity for Hosts {
                 lines.retain(|(_, ns)| !ns.is_empty());
                 lines.push((ip.clone(), names.clone()));
                 save(ctx, &file, &lines)?;
-                ctx.say(&format!("{} point(s) to {ip}.", names.join(", ")));
+                ctx.done(&format!("{} point(s) to {ip}.", names.join(", ")));
             }
             Some(("remove", a)) => {
                 let name = a.get_one::<String>("name").cloned().unwrap_or_default();
@@ -92,7 +92,7 @@ impl Oddity for Hosts {
                 }
                 lines.retain(|(_, ns)| !ns.is_empty());
                 save(ctx, &file, &lines)?;
-                ctx.say(&format!("{name} is gone from the hosts file."));
+                ctx.done(&format!("{name} is gone from the hosts file."));
             }
             _ => {
                 if lines.is_empty() {
@@ -174,6 +174,13 @@ mod tests {
                 .unwrap()
                 .starts_with("127.0.0.1 localhost\n")
         );
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_the_name_points() {
+        let (mut t, _) = host(Os::Linux);
+        odd(&mut t, &["add", "10.0.0.5", "nas", "--dry-run"]);
+        assert!(!t.output().contains("point(s)"), "{}", t.output());
     }
 
     #[test]

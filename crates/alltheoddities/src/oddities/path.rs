@@ -143,7 +143,7 @@ fn add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
     for file in crate::profile::profiles(ctx, &shell) {
         add_to_profile(&file, dir, ctx)?;
     }
-    ctx.say(&format!("{dir} is on PATH in each new shell."));
+    ctx.done(&format!("{dir} is on PATH in each new shell."));
     Ok(())
 }
 
@@ -228,7 +228,7 @@ fn fish_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
     if !out.success() {
         bail!("fish_add_path failed: {}", out.reason());
     }
-    ctx.say(&format!("{dir} is on PATH in each new fish shell."));
+    ctx.done(&format!("{dir} is on PATH in each new fish shell."));
     Ok(())
 }
 
@@ -287,7 +287,7 @@ fn windows_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
         format!("{now};{dir}")
     };
     windows_write(&value, ctx)?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "{dir} is in the user Path. Open a new window to use it."
     ));
     Ok(())
@@ -474,6 +474,7 @@ mod tests {
         );
         assert!(!t.home().join(".profile").exists());
         assert!(t.output().contains("would write:"), "{}", t.output());
+        assert!(!t.output().contains("is on PATH"), "{}", t.output());
     }
 
     #[test]
