@@ -26,7 +26,11 @@ function Get-Odd([string]$dir) {
     else { $base = "$repo/releases/latest/download" }
 
     $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    $arch = if ($cpu -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+    $arch = switch ($cpu) { 'ARM64' { 'aarch64' } 'AMD64' { 'x86_64' } }
+    if (-not $arch) {
+        Write-Host "odd has no build for the processor $cpu. Nothing is installed."
+        return $null
+    }
     $file = "odd-$arch-pc-windows-msvc.exe"
 
     $exe = Join-Path $dir 'odd.exe'
