@@ -5,7 +5,8 @@
 # The oddities
 
 This document says what each oddity changes on each host, and what `--undo`
-does. Each oddity is **experimental** until the first release.
+does. Each oddity is **experimental**: [releasing.md](releasing.md) says when
+one becomes stable.
 
 Each change goes into a record before `odd` makes it:
 `~/.local/state/odd/<oddity>.json` on macOS and Linux, and
@@ -84,7 +85,7 @@ Windows in each language.
    on, and `odd` says why.
 2. It writes `PasswordAuthentication no` and
    `ChallengeResponseAuthentication no` to
-   `/etc/ssh/sshd_config.d/50-odd.conf` when the main config includes that
+   `/etc/ssh/sshd_config.d/00-odd.conf` when the main config includes that
    directory. Otherwise it adds them in a block before the first `Match`
    line of `sshd_config`, because a line after `Match` applies only to that
    match.

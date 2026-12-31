@@ -36,7 +36,10 @@ is the month and the codename, such as `2026.12 "Astrolabe"`.
 | :-- | :-- |
 | experimental | Nothing. Flags and output can change in any release. |
 | stable | Its flags and exit codes stay the same. A change that breaks them needs a new oddity name, or a deprecation first. |
-| deprecated | It still runs, and it prints a warning. It goes away no earlier than the release after the one that marked it. |
+| deprecated | It still runs, and it must print a warning. It goes away no earlier than the release after the one that marked it. |
+
+No oddity is deprecated now, and `odd` has no code for the warning. Write that
+code with the first oddity that takes this label.
 
 Each new oddity starts as experimental. It becomes stable when CI passes on
 each host that it supports and the owner ran it on a real computer of each
@@ -51,7 +54,7 @@ Each release note has four parts: **New**, **Now stable**, **Fixed** and
    `version.rs`. Commit that change alone: `chore: set the version of the next release`.
 2. Move the "Unreleased" part of `CHANGELOG.md` under the new version.
 3. Tag the commit `v<version>`, and push the tag.
-4. The release workflow builds the six binaries, writes `SHA256SUMS`, makes
+4. The release workflow runs the tests on the three systems, builds the six binaries, writes `SHA256SUMS`, makes
    an attestation of build provenance, and opens a **draft** release. It stops
    if the tag does not match `odd --version`.
 5. Read the draft, then publish it. The installers and `odd update` read the
