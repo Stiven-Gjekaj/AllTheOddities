@@ -227,7 +227,7 @@ odd share ~/Downloads/build.zip # a link and a QR code for a phone
 odd expose 3000 --public        # a dev server on the internet, with Tailscale Funnel
 odd carry send laptop           # your settings files, over Taildrop
 odd carry receive --apply       # on the laptop
-sudo odd remote
+sudo odd remote                 # on Linux, without sudo
 odd font JetBrainsMono          # a Nerd Font, by name
 sudo odd devcert myapp.test     # https://localhost and https://myapp.test
 odd autostart add sync -- ~/bin/sync --quiet

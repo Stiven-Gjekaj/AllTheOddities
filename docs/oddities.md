@@ -341,12 +341,13 @@ name. Undo puts back the files before.
 | :-- | :-- | :-- |
 | macOS | Screen Sharing (`launchctl load -w` of its daemon) | yes |
 | Windows | Remote Desktop (`fDenyTSConnections` = 0) and its firewall rule | yes |
-| Linux | GNOME Remote Desktop (`grdctl rdp enable`) | no |
+| Linux | GNOME Remote Desktop (`grdctl rdp enable`) | no, and not with `sudo` |
 
 Windows Home has no Remote Desktop server, and `odd` says so. On Linux, set
 the user name and the password in Settings, because `grdctl` takes them only
-on the command line. Undo turns off only what `odd` turned on. Remote access
-that was on before stays on.
+on the command line. GNOME Remote Desktop belongs to one person, so `odd`
+stops under `sudo` there and changes nothing. Undo turns off only what `odd`
+turned on. Remote access that was on before stays on.
 
 ## odd font
 
