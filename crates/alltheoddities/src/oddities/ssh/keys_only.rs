@@ -132,8 +132,8 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
     };
     state::record(ctx, NAME, step)?;
     super::server::restart(ctx)?;
-    ctx.say("The SSH server accepts keys only.");
-    ctx.say("Test a key login from a second window before you close this one.");
+    ctx.done("The SSH server accepts keys only.");
+    ctx.done("Test a key login from a second window before you close this one.");
     Ok(())
 }
 

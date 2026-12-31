@@ -142,7 +142,7 @@ pub fn add(ctx: &mut Ctx<'_>, user: &str, keys: &[String]) -> Result<usize> {
     }
     ctx.write_file(&path, &text)?;
     protect(ctx, &path)?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "{added} key(s) of {user} may log in. The file has {count} key(s)."
     ));
     if ctx.host.os == Os::Windows && ctx.is_admin {

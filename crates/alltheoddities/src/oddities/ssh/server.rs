@@ -70,7 +70,7 @@ fn macos(ctx: &mut Ctx<'_>) -> Result<()> {
     if !out.success() {
         bail!("systemsetup failed: {}", out.reason());
     }
-    ctx.say("Remote Login is on.");
+    ctx.done("Remote Login is on.");
     Ok(())
 }
 
@@ -134,7 +134,7 @@ fn linux(ctx: &mut Ctx<'_>) -> Result<()> {
         undo_run(ctx, "systemctl", &["disable", "--now", unit])?;
     }
     run_ok(ctx, "systemctl", &["enable", "--now", unit])?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "The SSH server ({unit}) runs, and starts with the computer."
     ));
     Ok(())
@@ -171,7 +171,7 @@ fn windows_install(ctx: &mut Ctx<'_>) -> Result<()> {
     if state.stdout.contains("Installed") {
         return Ok(());
     }
-    ctx.say("Windows adds the OpenSSH server. This can take a few minutes.");
+    ctx.done("Windows adds the OpenSSH server. This can take a few minutes.");
     let args = ["-NoProfile", "-Command", CAPABILITY_ADD];
     let out = ctx.change("powershell", &args)?;
     if out.success() {
@@ -243,7 +243,7 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
             run_ok(ctx, "sc", &["config", "sshd", "start=", "auto"])?;
         }
         run_ok(ctx, "sc", &["start", "sshd"])?;
-        ctx.say("The SSH server runs, and starts with Windows.");
+        ctx.done("The SSH server runs, and starts with Windows.");
     }
     let rule = format!("name={FIREWALL_RULE}");
     let has_rule = ctx
@@ -270,7 +270,7 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
                 "localport=22",
             ],
         )?;
-        ctx.say("The firewall lets SSH in on port 22.");
+        ctx.done("The firewall lets SSH in on port 22.");
     }
     Ok(())
 }
@@ -535,6 +535,22 @@ mod tests {
         );
         enable(&mut t.ctx()).unwrap();
         assert!(!ran(&t, &["netsh", "advfirewall", "firewall", "add"]));
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_the_server_runs() {
+        let mac = TestCtx::new(Os::MacOs);
+        mac.runner
+            .answer("systemsetup", &[], Output::ok("Remote Login: Off\n"));
+        for mut t in [mac, linux("ubuntu"), windows()] {
+            t.dry_run = true;
+            enable(&mut t.ctx()).unwrap();
+            let out = t.output();
+            assert!(out.contains("would run:"), "{out}");
+            for claim in ["is on.", "runs, and", "lets SSH in"] {
+                assert!(!out.contains(claim), "{out}");
+            }
+        }
     }
 
     #[test]
