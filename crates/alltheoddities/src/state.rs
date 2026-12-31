@@ -2,9 +2,10 @@
 //!
 //! Each oddity has one file in the state directory. It holds no secret.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -69,6 +70,21 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The text of a file, or none when there is no file. A file that `odd`
+/// cannot read, or that is not UTF-8, is an error and not an empty file: a
+/// write would lose its text.
+pub fn read_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::InvalidData => bail!(
+            "{} is not UTF-8 text, so odd does not change it",
+            path.display()
+        ),
+        Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
 fn path_of(ctx: &Ctx<'_>, oddity: &str) -> PathBuf {
     ctx.state_dir.join(format!("{oddity}.json"))
 }
@@ -82,7 +98,7 @@ fn load(path: &Path) -> Result<File> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
             .with_context(|| format!("the state file {} is damaged", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(File::default()),
         Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
     }
 }
@@ -90,7 +106,7 @@ fn load(path: &Path) -> Result<File> {
 fn save(path: &Path, file: &File) -> Result<()> {
     if file.steps.is_empty() {
         return match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         };
     }
@@ -106,6 +122,22 @@ fn save(path: &Path, file: &File) -> Result<()> {
 /// text of the file, and takes the new checksum. In dry-run it records
 /// nothing.
 pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
+    if let Undo::RestoreFile {
+        path,
+        before: None,
+        after_sha256,
+    } = &step
+        && path.exists()
+        && std::fs::read(path)
+            .map(|now| sha256_hex(&now))
+            .ok()
+            .as_ref()
+            != Some(after_sha256)
+    {
+        // Undo would delete a file that odd did not make.
+        read_text(path)?;
+        bail!("{} exists already, so odd keeps it", path.display());
+    }
     if ctx.dry_run {
         return Ok(());
     }
@@ -172,7 +204,7 @@ pub fn upsert_block(
     body: &str,
     before: &dyn Fn(&str) -> bool,
 ) -> Result<bool> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = read_text(path)?.unwrap_or_default();
     let new = crate::block::upsert_before(&text, name, body, "#", before);
     if new == text {
         return Ok(false);
@@ -233,7 +265,7 @@ fn undo_one(
             name,
             comment,
         } => {
-            let Ok(text) = std::fs::read_to_string(path) else {
+            let Some(text) = read_text(path)? else {
                 return Ok(());
             };
             if crate::block::contains(&text, name, comment) {
@@ -248,13 +280,13 @@ fn undo_one(
         } => {
             let now = match std::fs::read(path) {
                 // A file that odd made, and that is gone, needs no undo.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && before.is_none() => {
+                Err(e) if e.kind() == ErrorKind::NotFound && before.is_none() => {
                     return Ok(());
                 }
                 other => other.context("could not read the file")?,
             };
             if sha256_hex(&now) != *after_sha256 {
-                anyhow::bail!("the file changed after odd wrote it, so odd keeps it");
+                bail!("the file changed after odd wrote it, so odd keeps it");
             }
             match before {
                 Some(text) => ctx.write_file(path, text),
@@ -265,7 +297,7 @@ fn undo_one(
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = ctx.change(program, &args)?;
             if !out.success() {
-                anyhow::bail!("it failed: {}", out.reason());
+                bail!("it failed: {}", out.reason());
             }
             Ok(())
         }
@@ -463,5 +495,65 @@ mod tests {
         t.dry_run = true;
         record(&mut t.ctx(), "x", run("a", "1")).unwrap();
         assert!(!t.state_dir().join("x.json").exists());
+    }
+
+    fn put_block(t: &mut TestCtx, path: &Path, body: &str) -> Result<bool> {
+        upsert_block(&mut t.ctx(), "x", path, "x", body, &|_: &str| false)
+    }
+
+    /// A file of the person, in the temporary home folder.
+    fn file(t: &TestCtx, bytes: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(t.home()).unwrap();
+        let path = t.home().join("f");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_block_does_not_replace_a_file_that_is_not_utf8() {
+        let mut t = TestCtx::new(Os::Linux);
+        let old = b"# Caf\xe9\n";
+        let path = file(&t, old);
+        let why = format!("{:#}", put_block(&mut t, &path, "one").unwrap_err());
+        assert!(why.contains(&*path.to_string_lossy()), "{why}");
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_step_that_would_delete_a_file_of_the_person_is_an_error() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"# Caf\xe9\n");
+        let step = Undo::RestoreFile {
+            path,
+            before: None,
+            after_sha256: sha256_hex(b"new"),
+        };
+        assert!(record(&mut t.ctx(), "x", step).is_err());
+        assert!(steps(&t.ctx(), "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn undo_of_a_block_in_a_file_that_is_not_utf8_is_skipped() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"mine\n");
+        put_block(&mut t, &path, "one").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend(b"# Caf\xe9\n");
+        std::fs::write(&path, &bytes).unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(steps(&t.ctx(), "x").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn undo_of_a_block_in_a_file_that_is_gone_is_done() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"mine\n");
+        put_block(&mut t, &path, "one").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty(), "{report:?}");
     }
 }
