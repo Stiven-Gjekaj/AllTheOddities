@@ -218,7 +218,7 @@ fn add(ctx: &mut Ctx<'_>, name: &str, command: &[String]) -> Result<()> {
             crate::winreg::write(ctx, RUN_KEY, &value, "REG_SZ", &windows_line(command))?;
         }
     }
-    ctx.say(&format!("{name} starts at each login."));
+    ctx.done(&format!("{name} starts at each login."));
     Ok(())
 }
 
@@ -246,7 +246,7 @@ fn remove(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
             let _ = ctx.change("reg", &["delete", RUN_KEY, "/v", &value, "/f"]);
         }
     }
-    ctx.say(&format!("{name} no longer starts at login."));
+    ctx.done(&format!("{name} no longer starts at login."));
     Ok(())
 }
 
@@ -453,5 +453,14 @@ mod tests {
         t.out.clear();
         odd(&mut t, &["list"]);
         assert_eq!(t.output().trim(), "sync");
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_the_program_starts() {
+        let mut t = host(Os::Linux);
+        odd(&mut t, &["add", "x", "--dry-run", "--", "/bin/x"]);
+        odd(&mut t, &["remove", "x", "--dry-run"]);
+        assert!(!t.output().contains("at each login."), "{}", t.output());
+        assert!(!t.output().contains("no longer"), "{}", t.output());
     }
 }

@@ -156,7 +156,7 @@ impl Oddity for Apps {
                     ctx.say(&format!("{} exists already. odd keeps it.", path.display()));
                 } else {
                     ctx.write_file(&path, "# The apps that odd apps install installs. odd apps catalog lists the names.\napps = [\"git\", \"gh\"]\n\n# An app that the catalog does not know:\n# [custom.myapp]\n# brew = \"myapp\"\n# winget = \"Vendor.MyApp\"\n")?;
-                    ctx.say(&format!(
+                    ctx.done(&format!(
                         "Edit {}, then run odd apps install.",
                         path.display()
                     ));
@@ -517,5 +517,13 @@ mod tests {
         let mut t = mac();
         assert_eq!(odd(&mut t, &["install"]), Exit::Failed);
         assert!(t.output().contains("odd apps init"), "{}", t.output());
+    }
+
+    #[test]
+    fn a_dry_run_of_init_does_not_name_a_file_to_edit() {
+        let mut t = mac();
+        odd(&mut t, &["init", "--dry-run"]);
+        assert!(t.output().contains("would write"), "{}", t.output());
+        assert!(!t.output().contains("Edit "), "{}", t.output());
     }
 }

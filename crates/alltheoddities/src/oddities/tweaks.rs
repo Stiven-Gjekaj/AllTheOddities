@@ -347,14 +347,14 @@ fn apply(ctx: &mut Ctx<'_>, only: &[String], user_only: bool) -> Result<Exit> {
         for s in t.settings {
             set(ctx, s)?;
         }
-        ctx.say(&format!("{} is on.", t.name));
+        ctx.done(&format!("{} is on.", t.name));
     }
     if os == Os::MacOs {
         if todo.iter().any(|t| t.name == "hidden-files") {
             let _ = ctx.change("killall", &["Finder"]);
         }
         if todo.iter().any(|t| t.name == "key-repeat") {
-            ctx.say("Key repeat changes at the next login.");
+            ctx.done("Key repeat changes at the next login.");
         }
     }
     Ok(Exit::Done)
@@ -575,5 +575,13 @@ mod tests {
         );
         odd(&mut t, &["--undo"]);
         assert!(!t.sys("/etc/sysctl.d/90-odd.conf").exists());
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_a_tweak_is_on() {
+        let mut t = windows();
+        odd(&mut t, &["apply", "--dry-run"]);
+        assert!(t.output().contains("would run: reg add"), "{}", t.output());
+        assert!(!t.output().contains(" is on."), "{}", t.output());
     }
 }

@@ -78,11 +78,13 @@ impl Oddity for CachePurge {
             };
             if take {
                 ctx.remove_dir(path)?;
-                ctx.say(&format!("Deleted {name}: {}", human(bytes)));
+                ctx.done(&format!("Deleted {name}: {}", human(bytes)));
                 freed += bytes;
             }
         }
-        if !m.get_flag("list") {
+        if ctx.dry_run {
+            ctx.say(&format!("would free {}", human(freed)));
+        } else if !m.get_flag("list") {
             ctx.say(&format!(
                 "Freed {}. Each tool fills its cache again when it needs it.",
                 human(freed)
@@ -280,5 +282,15 @@ mod tests {
         assert_eq!(human(512), "512 B");
         assert_eq!(human(1536), "1.5 KB");
         assert_eq!(human(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_deleted() {
+        let mut t = TestCtx::new(Os::Linux);
+        fill(&t, ".npm/_cacache", 10);
+        odd(&mut t, &["--all", "--dry-run"]);
+        let out = t.output();
+        assert!(!out.contains("Deleted") && !out.contains("Freed"), "{out}");
+        assert!(out.contains("would free 10 B"), "{out}");
     }
 }

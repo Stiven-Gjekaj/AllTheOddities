@@ -316,6 +316,14 @@ impl Ctx<'_> {
         std::fs::remove_file(path).with_context(|| format!("could not delete {}", path.display()))
     }
 
+    /// Prints one line that says that a change is made. In dry-run it prints
+    /// nothing, because nothing changed.
+    pub fn done(&mut self, line: &str) {
+        if !self.dry_run {
+            self.say(line);
+        }
+    }
+
     /// Prints one line for the person.
     pub fn say(&mut self, line: &str) {
         let _ = writeln!(self.out, "{line}");

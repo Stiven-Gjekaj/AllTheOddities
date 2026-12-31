@@ -147,6 +147,9 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     if !out.success() {
         bail!("Taildrop could not send to {computer}: {}", out.reason());
     }
+    if ctx.dry_run {
+        return Ok(());
+    }
     ctx.say(&format!("Sent to {computer}:"));
     for r in &rels {
         ctx.say(&format!("  {r}"));
@@ -243,7 +246,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<()> {
         state::record(ctx, NAME, step)?;
         ctx.write_file(&to, &text)?;
     }
-    ctx.say("The files are in your home directory. odd carry --undo puts back the old ones.");
+    ctx.done("The files are in your home directory. odd carry --undo puts back the old ones.");
     Ok(())
 }
 
@@ -404,5 +407,16 @@ mod tests {
         let staging = t.state_dir().join("carry");
         let last = t.runner.calls().pop().unwrap();
         assert_eq!(last, ["chown", "-R", "ann", &staging.to_string_lossy()]);
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_the_files_moved() {
+        let mut t = host();
+        received(&t);
+        odd(&mut t, &["send", "laptop", "--dry-run"]);
+        odd(&mut t, &["receive", "--apply", "--dry-run"]);
+        let out = t.output();
+        assert!(!out.contains("Sent to"), "{out}");
+        assert!(!out.contains("are in your home directory"), "{out}");
     }
 }
