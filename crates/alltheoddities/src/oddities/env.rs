@@ -172,23 +172,29 @@ fn name_of(statement: &str) -> Option<&str> {
     Some(statement.strip_prefix("export ")?.split_once('=')?.0)
 }
 
+/// The name of the variable that a step of Windows or of fish puts back.
+fn name_of_step(step: &Undo) -> Option<String> {
+    let (Undo::Run { program, args } | Undo::SetValue { program, args, .. }) = step else {
+        return None;
+    };
+    match program.as_str() {
+        // reg add <key> /v <name>
+        "reg" => args.get(3).cloned(),
+        // fish -c "set -Ux <name> <value>"
+        _ => args.get(1)?.split_whitespace().nth(2).map(str::to_owned),
+    }
+}
+
 fn list(ctx: &mut Ctx<'_>) -> Result<()> {
-    let names: Vec<String> = if ctx.host.os == Os::Windows {
-        state::steps(ctx, NAME)?
-            .into_iter()
-            .filter_map(|s| match s {
-                Undo::Run { args, .. } | Undo::SetValue { args, .. } => args.get(3).cloned(),
-                _ => None,
-            })
-            .collect()
-    } else {
+    // Windows and fish keep the variables, so only the record has the names.
+    let steps = state::steps(ctx, NAME)?;
+    let mut names: Vec<String> = steps.iter().filter_map(name_of_step).collect();
+    if ctx.host.os != Os::Windows {
         let text = std::fs::read_to_string(ctx.home.join(".profile")).unwrap_or_default();
         let body = crate::block::body(&text, NAME, "#").unwrap_or_default();
-        statements(&body)
-            .iter()
-            .filter_map(|s| name_of(s).map(str::to_owned))
-            .collect()
-    };
+        let statements = statements(&body);
+        names.extend(statements.iter().filter_map(|s| name_of(s)).map(Into::into));
+    }
     if names.is_empty() {
         ctx.say("odd env has set no variable.");
     }
@@ -455,6 +461,27 @@ mod tests {
         );
         assert_eq!(odd(&mut t, &["set", "EDITOR", "nvim"]), Exit::Failed);
         assert_eq!(t.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn fish_list_shows_the_names() {
+        let mut t = fish("");
+        fish_set(&mut t, "set -Ue EDITOR");
+        t.out.clear();
+        odd(&mut t, &["list"]);
+        assert_eq!(t.output(), "EDITOR\n");
+    }
+
+    #[test]
+    fn list_shows_the_names_of_an_older_record() {
+        let mut t = unix();
+        let step = Undo::Run {
+            program: "fish".into(),
+            args: vec!["-c".into(), "set -Ue PAGER".into()],
+        };
+        state::record(&mut t.ctx(), NAME, step).unwrap();
+        odd(&mut t, &["list"]);
+        assert_eq!(t.output(), "PAGER\n");
     }
 
     #[test]
