@@ -74,8 +74,14 @@ impl Oddity for Firewall {
                 ));
             }
         } else {
-            close_port(ctx, &places, &spec)?;
-            ctx.done(&format!("Port {spec} is closed."));
+            if close_port(ctx, &places, &spec)? {
+                ctx.done(&format!("Port {spec} is closed."));
+            } else {
+                ctx.say(&format!(
+                    "The firewall has no rule for exactly {spec}, so odd changed nothing."
+                ));
+                ctx.say("Another rule, such as a service or a range, can still open the port.");
+            }
         }
         Ok(Exit::Done)
     }
@@ -135,10 +141,31 @@ fn open_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
     Ok(changed)
 }
 
-/// Closes a port, and takes the steps that close it out of the record.
-fn close_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<()> {
+/// Closes a port, and takes the steps that close it out of the record. For a
+/// rule that odd did not make, it records how to put the rule back. Gives false
+/// when there is no rule to delete.
+fn close_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
+    let mut changed = false;
     for place in places {
-        run_ok(ctx, place.program(), &place.close(spec))?;
+        let mut rules = place.rules(ctx, spec)?;
+        rules.retain(|r| !denies(r));
+        let before = state::steps(ctx, NAME)?;
+        let ours = before.iter().any(|s| place.opened(s, spec));
+        for rule in rules {
+            let close = place.close_rule(&rule, spec);
+            if !ours {
+                let step = Undo::Run {
+                    program: place.program().to_owned(),
+                    args: rule,
+                };
+                state::record(ctx, NAME, step)?;
+            }
+            if let Err(why) = run_ok(ctx, place.program(), &close) {
+                state::forget(ctx, NAME, &|s| !before.contains(s))?;
+                return Err(why);
+            }
+            changed = true;
+        }
         state::forget(ctx, NAME, &|s| place.opened(s, spec))?;
     }
     // Version 2026.12.1 recorded one reload of firewalld for all its ports.
@@ -148,7 +175,7 @@ fn close_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<()> {
     {
         state::forget(ctx, NAME, &is_reload)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn is_reload(step: &Undo) -> bool {
@@ -222,7 +249,17 @@ impl Place {
         }
     }
 
-    /// The arguments that close a port.
+    /// The arguments that delete one rule of [`Place::rules`].
+    fn close_rule(self, rule: &[String], spec: &str) -> Vec<String> {
+        if self != Place::Ufw {
+            return self.close(spec);
+        }
+        // ufw finds a rule by its action and its port, with no comment.
+        let rule = rule.iter().take_while(|w| *w != "comment").cloned();
+        std::iter::once("delete".to_owned()).chain(rule).collect()
+    }
+
+    /// The arguments that close a port that odd opened.
     fn close(self, spec: &str) -> Vec<String> {
         match self {
             Place::Windows => {
@@ -457,6 +494,18 @@ mod tests {
         t
     }
 
+    /// A host with a firewall whose rules open this port.
+    fn has_rule(t: &TestCtx, spec: &str) {
+        ufw_has(t, &format!("ufw allow {spec}\n"));
+        let ask = format!("--query-port={spec}");
+        for args in [vec!["--permanent", &ask], vec![ask.as_str()]] {
+            t.runner.answer("firewall-cmd", &args, Output::ok("yes\n"));
+        }
+        let name = format!("name=odd-{}", spec.replace('/', "-"));
+        let show = ["advfirewall", "firewall", "show", "rule", &name];
+        t.runner.answer("netsh", &show, Output::ok("Rule Name: x"));
+    }
+
     /// The rules that ufw shows from now on.
     fn ufw_has(t: &TestCtx, rules: &str) {
         t.runner.answer("ufw", &["show"], Output::ok(rules));
@@ -527,6 +576,7 @@ mod tests {
             };
             odd(&mut t, &["open", "3000"]);
             odd(&mut t, &["open", "3001"]);
+            has_rule(&t, "3000/tcp");
             assert_eq!(odd(&mut t, &["close", "3000"]), Exit::Done);
             t.out.clear();
             odd(&mut t, &["list"]);
@@ -534,6 +584,30 @@ mod tests {
             odd(&mut t, &["close", "3001"]);
             assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
         }
+    }
+
+    #[test]
+    fn undo_puts_back_a_rule_of_the_person_that_close_deleted() {
+        let mut t = linux(true, false);
+        ufw_has(&t, "ufw limit 22/tcp comment 'my ssh'\n");
+        t.runner.answer("ufw", &["limit"], Output::ok(""));
+        assert_eq!(odd(&mut t, &["close", "22"]), Exit::Done);
+        assert!(ran(&t, &["ufw", "delete", "limit", "22/tcp"]));
+        t.out.clear();
+        odd(&mut t, &["list"]);
+        assert!(!t.output().contains("22"), "{}", t.output());
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let last = t.runner.calls().pop().unwrap();
+        assert_eq!(last, ["ufw", "limit", "22/tcp", "comment", "my ssh"]);
+    }
+
+    #[test]
+    fn close_with_no_rule_says_that_the_port_can_be_open() {
+        let mut t = linux(false, true);
+        assert_eq!(odd(&mut t, &["close", "22"]), Exit::Done);
+        assert!(!t.output().contains("is closed"), "{}", t.output());
+        assert!(!ran(&t, &["firewall-cmd", "--remove-port=22/tcp"]));
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
     }
 
     #[test]
@@ -684,6 +758,7 @@ mod tests {
     #[test]
     fn close_removes_the_rule() {
         let mut t = windows();
+        has_rule(&t, "3000/tcp");
         odd(&mut t, &["close", "3000"]);
         assert!(ran(
             &t,
