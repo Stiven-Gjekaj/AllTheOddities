@@ -118,9 +118,10 @@ fn save(path: &Path, file: &File) -> Result<()> {
 }
 
 /// Records a step before the change that it reverts. A step that is there
-/// already is not added again. A second change to a file keeps the first
-/// text of the file, and takes the new checksum. In dry-run it records
-/// nothing.
+/// already is not added again. A second change to a file joins the first one:
+/// it keeps the first text, and takes the new checksum. When the person
+/// changed the file between the two, it is a step of its own, so undo goes
+/// back to the text of the person. In dry-run it records nothing.
 pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     if let Undo::RestoreFile {
         path,
@@ -148,22 +149,22 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
     }
     if let Undo::RestoreFile {
         path: p,
+        before: text,
         after_sha256: new_sum,
-        ..
     } = &step
+        && let Some(Undo::RestoreFile {
+            before,
+            after_sha256,
+            ..
+        }) = file
+            .steps
+            .iter_mut()
+            .rfind(|s| matches!(s, Undo::RestoreFile { path, .. } if path == p))
+        && (text == before
+            || text.as_ref().map(|t| sha256_hex(t.as_bytes())).as_ref() == Some(after_sha256))
     {
-        for old in &mut file.steps {
-            if let Undo::RestoreFile {
-                path: q,
-                after_sha256,
-                ..
-            } = old
-                && q == p
-            {
-                *after_sha256 = new_sum.clone();
-                return save_as_person(ctx, &path, &file);
-            }
-        }
+        *after_sha256 = new_sum.clone();
+        return save_as_person(ctx, &path, &file);
     }
     file.steps.push(step);
     save_as_person(ctx, &path, &file)
@@ -555,5 +556,51 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         assert!(report.skipped.is_empty(), "{report:?}");
+    }
+
+    /// Writes a whole file as an oddity does: the record, then the file.
+    fn rewrite(t: &mut TestCtx, path: &Path, text: &str) {
+        let step = Undo::RestoreFile {
+            path: path.to_owned(),
+            before: read_text(path).unwrap(),
+            after_sha256: sha256_hex(text.as_bytes()),
+        };
+        record(&mut t.ctx(), "x", step).unwrap();
+        t.ctx().write_file(path, text).unwrap();
+    }
+
+    #[test]
+    fn undo_goes_back_to_the_text_that_the_person_wrote_between_two_changes() {
+        for old in [None, Some("old\n")] {
+            let mut t = TestCtx::new(Os::Linux);
+            let path = file(&t, b"");
+            std::fs::remove_file(&path).unwrap();
+            if let Some(old) = old {
+                std::fs::write(&path, old).unwrap();
+            }
+            rewrite(&mut t, &path, "one\n");
+            std::fs::write(&path, "one\nmine\n").unwrap();
+            rewrite(&mut t, &path, "two\n");
+            rewrite(&mut t, &path, "three\n");
+            let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nmine\n");
+            assert_eq!(
+                report.skipped.len(),
+                1,
+                "the first change stays: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_there_and_back_and_there_again_goes_back_to_the_first_text() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = file(&t, b"old\n");
+        for text in ["one\n", "old\n", "one\n"] {
+            rewrite(&mut t, &path, text);
+        }
+        let report = undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
     }
 }
