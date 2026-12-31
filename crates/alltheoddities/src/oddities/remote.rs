@@ -39,6 +39,10 @@ impl Oddity for Remote {
     fn run(&self, _m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match ctx.host.os {
             Os::MacOs => {
+                if mac_is_on(ctx)? {
+                    ctx.say("Screen Sharing is on already. odd changed nothing.");
+                    return Ok(Exit::Done);
+                }
                 let undo = Undo::Run {
                     program: "launchctl".into(),
                     args: vec!["unload".into(), "-w".into(), MAC_PLIST.into()],
@@ -57,32 +61,27 @@ impl Oddity for Remote {
                     return Ok(Exit::Usage);
                 }
                 let before = crate::winreg::read(ctx, TS_KEY, "fDenyTSConnections")?;
-                if before.as_ref().map(|(_, d)| d.as_str()) != Some("0x0") {
-                    state::record(
-                        ctx,
-                        NAME,
-                        crate::winreg::undo_step(TS_KEY, "fDenyTSConnections", before),
-                    )?;
-                    crate::winreg::write(ctx, TS_KEY, "fDenyTSConnections", "REG_DWORD", "0x0")?;
+                if before.is_none_or(|(_, data)| data != "0x0") {
+                    let name = "fDenyTSConnections";
+                    crate::winreg::set(ctx, NAME, TS_KEY, name, "REG_DWORD", "0x0")?;
                 }
-                let undo = Undo::Run {
-                    program: "powershell".into(),
-                    args: vec![
-                        "-NoProfile".into(),
-                        "-Command".into(),
-                        format!("Disable-NetFirewallRule -Name {RDP_RULE}"),
-                    ],
-                };
-                state::record(ctx, NAME, undo)?;
-                ok(
-                    ctx,
-                    "powershell",
-                    &[
-                        "-NoProfile",
-                        "-Command",
-                        &format!("Enable-NetFirewallRule -Name {RDP_RULE}"),
-                    ],
-                )?;
+                let read = format!("(Get-NetFirewallRule -Name {RDP_RULE}).Enabled");
+                let query = ["powershell", "-NoProfile", "-Command", &read];
+                let rule = ctx.query(query[0], &query[1..])?;
+                // With the rule on, undo would close it for a person who used
+                // Remote Desktop before odd.
+                if rule.stdout.trim() != "True" {
+                    let command = |verb: &str| {
+                        let line = format!("{verb}-NetFirewallRule -Name {RDP_RULE}");
+                        vec!["-NoProfile".to_owned(), "-Command".into(), line]
+                    };
+                    let undo = ("powershell", command("Disable"));
+                    state::change_value(ctx, NAME, &query, undo, &mut |ctx| {
+                        let on = command("Enable");
+                        let on: Vec<&str> = on.iter().map(String::as_str).collect();
+                        ok(ctx, "powershell", &on)
+                    })?;
+                }
                 ctx.say(
                     "Remote Desktop is on. Connect with the Remote Desktop app to this computer.",
                 );
@@ -91,18 +90,37 @@ impl Oddity for Remote {
                 if !ctx.runner.on_path("grdctl") {
                     bail!("this Linux has no grdctl, so odd cannot turn on GNOME Remote Desktop");
                 }
-                let undo = Undo::Run {
-                    program: "grdctl".into(),
-                    args: vec!["rdp".into(), "disable".into()],
-                };
-                state::record(ctx, NAME, undo)?;
-                ok(ctx, "grdctl", &["rdp", "enable"])?;
+                if !rdp_is_on(&ctx.query("grdctl", &["status"])?.stdout) {
+                    let undo = Undo::Run {
+                        program: "grdctl".into(),
+                        args: vec!["rdp".into(), "disable".into()],
+                    };
+                    state::record(ctx, NAME, undo)?;
+                    ok(ctx, "grdctl", &["rdp", "enable"])?;
+                }
                 ctx.say("GNOME Remote Desktop is on.");
                 ctx.say("Set its user name and password in Settings > System > Remote Desktop. grdctl takes them only on the command line, where other programs can read them.");
             }
         }
         Ok(Exit::Done)
     }
+}
+
+/// True when the daemon of Screen Sharing is loaded.
+fn mac_is_on(ctx: &Ctx<'_>) -> Result<bool> {
+    let print = ["print", "system/com.apple.screensharing"];
+    Ok(ctx.query("launchctl", &print)?.success())
+}
+
+/// True when the answer of `grdctl status` says that RDP is on. The answer has
+/// a part for VNC too, with the same words.
+fn rdp_is_on(status: &str) -> bool {
+    status
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "RDP:")
+        .find_map(|l| l.strip_prefix("Status:"))
+        .is_some_and(|s| s.trim() == "enabled")
 }
 
 fn ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
@@ -176,8 +194,47 @@ mod tests {
     fn macos_loads_screen_sharing() {
         let mut t = TestCtx::new(Os::MacOs);
         t.runner.answer("launchctl", &[], Output::ok(""));
+        t.runner
+            .answer_once("launchctl", &["print"], Output::fail(113, "not found"));
         assert_eq!(odd(&mut t, &[]), Exit::Done);
-        assert_eq!(t.runner.calls()[0], ["launchctl", "load", "-w", MAC_PLIST]);
+        assert_eq!(t.runner.calls()[1], ["launchctl", "load", "-w", MAC_PLIST]);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let last = t.runner.calls().pop().unwrap();
+        assert_eq!(last, ["launchctl", "unload", "-w", MAC_PLIST]);
+    }
+
+    #[test]
+    fn undo_keeps_remote_access_that_was_on_before() {
+        let mac = TestCtx::new(Os::MacOs);
+        mac.runner.answer("launchctl", &["print"], Output::ok("{}"));
+        let linux = TestCtx::new(Os::Linux);
+        linux.runner.with_path(&["grdctl"]);
+        linux.runner.answer(
+            "grdctl",
+            &["status"],
+            Output::ok("Overall:\n\tUnit status: active\nRDP:\n\tStatus: enabled\n\tPort: 3389\nVNC:\n\tStatus: disabled\n"),
+        );
+        let win = windows("Professional");
+        win.runner.answer(
+            "reg",
+            &["query", TS_KEY],
+            Output::ok("    fDenyTSConnections    REG_DWORD    0x0\r\n"),
+        );
+        win.runner.answer("powershell", &[], Output::ok("True\r\n"));
+        for mut t in [mac, linux, win] {
+            assert_eq!(odd(&mut t, &[]), Exit::Done);
+            assert!(t.output().contains(" on"), "{}", t.output());
+            assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), [], "{:?}", t.os);
+        }
+    }
+
+    #[test]
+    fn vnc_does_not_count_as_rdp() {
+        assert!(!rdp_is_on(
+            "RDP:\n\tStatus: disabled\nVNC:\n\tStatus: enabled\n"
+        ));
+        assert!(!rdp_is_on("VNC:\n\tStatus: enabled\n"));
+        assert!(!rdp_is_on(""));
     }
 
     #[test]
@@ -194,7 +251,7 @@ mod tests {
         t.runner.with_path(&["grdctl"]);
         t.runner.answer("grdctl", &[], Output::ok(""));
         assert_eq!(odd(&mut t, &[]), Exit::Done);
-        assert_eq!(t.runner.calls()[0], ["grdctl", "rdp", "enable"]);
+        assert_eq!(t.runner.calls()[1], ["grdctl", "rdp", "enable"]);
         assert!(t.output().contains("Settings"), "{}", t.output());
     }
 
