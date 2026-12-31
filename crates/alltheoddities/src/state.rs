@@ -520,10 +520,28 @@ pub fn undo_some(
 fn undo_run(ctx: &mut Ctx<'_>, program: &str, args: &[String]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = ctx.change(program, &args)?;
-    if !out.success() && !crate::winreg::is_gone(ctx, program, &args) {
+    if !out.success()
+        && !crate::winreg::is_gone(ctx, program, &args)
+        && !login_file_is_gone(ctx, program, &args)
+    {
         bail!("it failed: {}", out.reason());
     }
     Ok(())
+}
+
+/// True when the command stops a unit or a launch agent of the person whose
+/// file is gone. It cannot start at the next login, so nothing is left to undo.
+fn login_file_is_gone(ctx: &Ctx<'_>, program: &str, args: &[&str]) -> bool {
+    let file = match (program, args) {
+        ("systemctl", ["--user", "disable", "--now", unit]) => {
+            ctx.home.join(".config/systemd/user").join(unit)
+        }
+        ("launchctl", ["unload", "-w", file]) if Path::new(file).starts_with(&ctx.home) => {
+            PathBuf::from(file)
+        }
+        _ => return false,
+    };
+    matches!(file.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
 fn undo_one(

@@ -833,4 +833,36 @@ mod tests {
         let starts: Vec<_> = calls[first..].iter().filter(starts).collect();
         assert_eq!(starts.len(), 1, "{starts:?}");
     }
+
+    #[test]
+    fn undo_goes_on_when_the_file_of_a_command_is_gone() {
+        for (os, program, args, rel) in [
+            (
+                Os::Linux,
+                "systemctl",
+                ["--user", "disable"],
+                ".config/systemd/user/odd-sync.service",
+            ),
+            (
+                Os::MacOs,
+                "launchctl",
+                ["unload", "-w"],
+                "Library/LaunchAgents/com.odd.sync.plist",
+            ),
+        ] {
+            let mut t = host(os);
+            odd(&mut t, &ARGS);
+            let refused = Output::fail(1, "it does not exist");
+            t.runner.answer(program, &args, refused);
+            // The file is there, so the error counts.
+            let record = t.state_dir().join("autostart.json");
+            let steps = std::fs::read(&record).unwrap();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+            // Version 2026.12.1 left the steps of a command that it removed.
+            std::fs::write(&record, steps).unwrap();
+            assert!(!t.home().join(rel).exists());
+            t.out.clear();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Done, "{}", t.output());
+        }
+    }
 }
