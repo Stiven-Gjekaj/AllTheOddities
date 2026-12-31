@@ -152,7 +152,7 @@ impl Ctx<'_> {
 
     /// An error when `program` is fish and `odd` runs under sudo. fish keeps its
     /// variables for each person, so it would read and set those of root.
-    pub fn fish_of_the_person(&self, program: &str) -> Result<()> {
+    fn fish_of_the_person(&self, program: &str) -> Result<()> {
         if program == "fish" && self.is_admin && self.env.contains_key("SUDO_USER") {
             bail!("fish keeps its variables for each person. Run odd without sudo");
         }

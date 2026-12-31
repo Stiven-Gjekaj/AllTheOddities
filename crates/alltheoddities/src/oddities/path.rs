@@ -258,11 +258,26 @@ fn fish_form(dir: &str) -> String {
 }
 
 fn fish_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
-    ctx.fish_of_the_person("fish")?;
     if !std::path::Path::new(dir).is_dir() {
         bail!("fish takes only a directory that exists, and {dir} does not exist");
     }
     let dir = fish_form(dir);
+    let q = crate::profile::fish_quote(&dir);
+    // The PATH of this run can be older than the variable of fish. A directory
+    // that the person added gets no step, because undo would take it out.
+    let read = format!(
+        "set -eg fish_user_paths; contains -- {q} $fish_user_paths; and echo odd-has; true"
+    );
+    let has = ctx.query("fish", &["-c", &read])?;
+    if !has.success() {
+        bail!("fish could not read its PATH: {}", has.reason());
+    }
+    if has.stdout.lines().any(|l| l == "odd-has") {
+        ctx.say(&format!(
+            "{dir} is in the PATH of fish already. Open a new shell to see it."
+        ));
+        return Ok(());
+    }
     state::record(
         ctx,
         NAME,
@@ -271,7 +286,6 @@ fn fish_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
             arg: dir.clone(),
         },
     )?;
-    let q = crate::profile::fish_quote(&dir);
     let out = ctx.change("fish", &["-c", &format!("fish_add_path -U -- {q}")])?;
     if !out.success() {
         bail!("fish_add_path failed: {}", out.reason());
@@ -569,9 +583,9 @@ mod tests {
             odd(&mut t, &["path", "add", &format!("{dir}/./")]),
             Exit::Done
         );
-        assert_eq!(t.runner.calls()[0][2], format!("fish_add_path -U -- {q}"));
+        assert_eq!(t.runner.calls()[1][2], format!("fish_add_path -U -- {q}"));
         assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
-        let script = t.runner.calls()[1][2].clone();
+        let script = t.runner.calls()[2][2].clone();
         assert!(script.contains(&format!("= {q};")), "{script}");
         assert!(
             script.ends_with("true; set -U fish_user_paths $keep"),
@@ -591,6 +605,20 @@ mod tests {
         assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
         assert!(t.output().contains("without sudo"), "{}", t.output());
         assert!(state::steps(&t.ctx(), NAME).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_undo_keeps_a_dir_that_the_person_added() {
+        let mut t = unix("/usr/bin/fish");
+        t.runner
+            .answer("fish", &[], Output::ok("Hello!\nodd-has\n"));
+        let dir = t.dir.path().to_string_lossy().into_owned();
+        assert_eq!(odd(&mut t, &["path", "add", &dir]), Exit::Done);
+        assert!(t.output().contains("already"), "{}", t.output());
+        let before = t.runner.calls().len();
+        assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
+        assert_eq!(t.runner.calls().len(), before, "{:?}", t.runner.calls());
     }
 
     #[test]
@@ -762,7 +790,7 @@ mod tests {
         odd(&mut t, &["path", "add", &dir]);
         let again = format!("{dir}/.//");
         assert_eq!(odd(&mut t, &["path", "remove", &again]), Exit::Done);
-        assert!(t.runner.calls()[1][2].contains("set -U fish_user_paths $keep"));
+        assert!(t.runner.calls()[2][2].contains("set -U fish_user_paths $keep"));
         assert!(state::steps(&t.ctx(), NAME).unwrap().is_empty());
     }
 
