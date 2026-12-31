@@ -142,8 +142,15 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     let home = ctx.home.to_string_lossy().into_owned();
     // With h, a link goes as the text of its target.
     let mut args = vec!["-chf", &tar_s, "-C", &home];
+    let mut program = "tar";
+    if ctx.host.os == Os::MacOs {
+        // Without the flag, another host gets a `._` file for each file. Only
+        // the tar of macOS knows it, and another tar can come first in PATH.
+        program = "/usr/bin/tar";
+        args.insert(0, "--no-mac-metadata");
+    }
     args.extend(rels.iter().map(String::as_str));
-    let out = ctx.change("tar", &args)?;
+    let out = ctx.change(program, &args)?;
     if !out.success() {
         bail!("tar failed: {}", out.reason());
     }
@@ -173,8 +180,11 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
     };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        // It does not follow a link to a folder.
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
             walk(&p, base, out);
+        } else if e.file_name().to_string_lossy().starts_with("._") {
+            // The metadata of macOS, which older versions of odd sent.
         } else if let Ok(rel) = p.strip_prefix(base) {
             out.push(rel.to_owned());
         }
@@ -726,5 +736,21 @@ mod tests {
         assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
         assert!(!t.home().join(".profile").exists());
         assert!(t.output().contains("it is a link"), "{}", t.output());
+    }
+
+    #[test]
+    fn the_metadata_files_of_macos_do_not_travel() {
+        let mut t = host();
+        t.os = Os::MacOs;
+        t.runner.answer("/usr/bin/tar", &[], Output::ok(""));
+        assert_eq!(odd(&mut t, &["send", "laptop"]), Exit::Done);
+        let call = t.runner.calls().remove(0);
+        assert_eq!(call[..3], ["/usr/bin/tar", "--no-mac-metadata", "-chf"]);
+
+        let mut t = host();
+        came(&t, TAR, ".zshrc=new\n._.zshrc=meta");
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+        assert!(!t.output().contains("._"), "{}", t.output());
+        assert!(!t.home().join("._.zshrc").exists());
     }
 }
