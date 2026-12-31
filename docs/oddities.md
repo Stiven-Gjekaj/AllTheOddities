@@ -276,7 +276,7 @@ which the camera of a phone reads to join the network.
 | :-- | :-- |
 | Windows | A rule `odd-<port>-<tcp|udp>` of `netsh advfirewall` |
 | Linux with ufw active | `ufw allow <port>/<proto>` |
-| Linux with firewalld running | `firewall-cmd --add-port` for now, and `--permanent --add-port` for each later start |
+| Linux with firewalld running | `firewall-cmd --add-port` for now, and `--permanent --add-port` for each later start, in the zone of the interface in use |
 
 On a Linux with no ufw and no firewalld that runs, `odd` changes nothing and
 says so. Another firewall can still close the port.
