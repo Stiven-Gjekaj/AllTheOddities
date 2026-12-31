@@ -96,23 +96,56 @@ fn set(ctx: &mut Ctx<'_>, name: &str, value: &str) -> Result<()> {
         ctx.say(&format!("{name} is set for each new fish shell."));
         return Ok(());
     }
+    if value.contains('\n') {
+        bail!("a value for this shell cannot have a line break. odd changes nothing");
+    }
     let line = format!("export {name}={}", crate::profile::sh_quote(value));
     for file in crate::profile::profiles(ctx, &shell) {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let prefix = format!("export {name}=");
-        let mut lines: Vec<String> = crate::block::body(&text, NAME, "#")
-            .map(|b| {
-                b.lines()
-                    .filter(|l| !l.starts_with(&prefix))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let body = crate::block::body(&text, NAME, "#").unwrap_or_default();
+        let mut lines: Vec<String> = statements(&body)
+            .into_iter()
+            .filter(|s| name_of(s) != Some(name))
+            .collect();
         lines.push(line.clone());
         state::upsert_block(ctx, NAME, &file, NAME, &lines.join("\n"), &|_: &str| false)?;
     }
     ctx.say(&format!("{name} is set for each new shell."));
     Ok(())
+}
+
+/// The statements of a block. An older `odd` wrote a value with a line break,
+/// so a statement goes on until its last quote is closed. When a quote stays
+/// open, for example after a line of the person, each line is a statement.
+fn statements(body: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in body.lines() {
+        match all.last_mut() {
+            Some(last) if open => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ => all.push(line.to_owned()),
+        }
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => open = !open,
+                '\\' if !open => drop(chars.next()),
+                _ => {}
+            }
+        }
+    }
+    if open {
+        return body.lines().map(str::to_owned).collect();
+    }
+    all
+}
+
+/// The name of the variable that a statement sets.
+fn name_of(statement: &str) -> Option<&str> {
+    Some(statement.strip_prefix("export ")?.split_once('=')?.0)
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -126,14 +159,10 @@ fn list(ctx: &mut Ctx<'_>) -> Result<()> {
             .collect()
     } else {
         let text = std::fs::read_to_string(ctx.home.join(".profile")).unwrap_or_default();
-        crate::block::body(&text, NAME, "#")
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| {
-                l.strip_prefix("export ")?
-                    .split_once('=')
-                    .map(|(n, _)| n.to_owned())
-            })
+        let body = crate::block::body(&text, NAME, "#").unwrap_or_default();
+        statements(&body)
+            .iter()
+            .filter_map(|s| name_of(s).map(str::to_owned))
             .collect()
     };
     if names.is_empty() {
@@ -204,6 +233,32 @@ mod tests {
             "{}",
             profile(&t)
         );
+    }
+
+    #[test]
+    fn a_value_with_a_line_break_is_refused() {
+        let mut t = unix();
+        assert_eq!(odd(&mut t, &["set", "A", "one\ntwo"]), Exit::Failed);
+        assert!(!t.home().join(".profile").exists());
+    }
+
+    #[test]
+    fn a_line_break_of_an_older_odd_goes_with_its_value() {
+        let mut t = unix();
+        let old = "export A='it'\\''s\nexport B=x'\nexport B='b'";
+        std::fs::create_dir_all(t.home()).unwrap();
+        let text = crate::block::upsert("", NAME, old, "#");
+        std::fs::write(t.home().join(".profile"), text).unwrap();
+        odd(&mut t, &["set", "B", "2"]);
+        odd(&mut t, &["set", "A", "1"]);
+        let body = crate::block::body(&profile(&t), NAME, "#").unwrap();
+        assert_eq!(body, "export B='2'\nexport A='1'");
+    }
+
+    #[test]
+    fn a_line_of_the_person_with_one_quote_hides_no_variable() {
+        let body = "# don't\nexport A='1'\nexport B='2'";
+        assert_eq!(statements(body).len(), 3);
     }
 
     #[test]
