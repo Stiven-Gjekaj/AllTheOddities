@@ -326,6 +326,7 @@ fn install(ctx: &mut Ctx<'_>, path: &std::path::Path) -> Result<Exit> {
                 "odd does not know {name}. Add [custom.{name}] to {}.",
                 path.display()
             ));
+            failed.push(name.clone());
             continue;
         };
         let Some((install, check)) = commands(m, &brew_path, &ids) else {
@@ -459,10 +460,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_app_is_named_and_skipped() {
+    fn an_unknown_app_fails_and_the_others_install() {
         let mut t = mac();
         file(&t, r#"apps = ["nope", "jq"]"#);
-        assert_eq!(odd(&mut t, &["install"]), Exit::Done);
+        assert_eq!(odd(&mut t, &["install"]), Exit::Failed);
         assert!(t.output().contains("nope"), "{}", t.output());
         assert_eq!(installs(&t), vec![vec!["brew", "install", "jq"]]);
     }
