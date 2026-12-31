@@ -302,35 +302,16 @@ impl KeyFile {
         let dir = ctx.state_dir.join(format!("key-{}", std::process::id()));
         let file = dir.join("authkey");
         let _ = std::fs::remove_dir_all(&dir);
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&file)?;
-            f.write_all(key.as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(&file, key)?;
-        }
+        ctx.make_private_dir(&dir)?;
         let guard = KeyFile { dir, file };
         if ctx.host.os == Os::Windows {
+            // The key gets the rights of the folder from its first moment.
             let user = ctx.env.get("USERNAME").cloned().unwrap_or_default();
-            let f = guard.file.to_string_lossy().into_owned();
-            ctx.change(
-                "icacls",
-                &[&f, "/inheritance:r", "/grant:r", &format!("{user}:F")],
-            )?;
+            let d = guard.dir.to_string_lossy().into_owned();
+            let rights = format!("{user}:(OI)(CI)F");
+            super::server::run_ok(ctx, "icacls", &[&d, "/inheritance:r", "/grant:r", &rights])?;
         }
+        ctx.write_private(&guard.file, key)?;
         Ok(guard)
     }
 }
@@ -875,6 +856,28 @@ mod tests {
         ] {
             assert_eq!(steps_after(state, Output::ok(""), prefs, ssh), want);
         }
+    }
+
+    #[test]
+    fn windows_makes_the_folder_of_the_key_private_first() {
+        let mut t = host(Os::Windows);
+        t.env.insert("USERNAME".into(), "you".into());
+        t.ask.push(KEY);
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        let calls = t.runner.calls();
+        let icacls = calls.iter().find(|c| c[0] == "icacls").unwrap();
+        assert!(!icacls[1].ends_with("authkey"), "{icacls:?}");
+        assert_eq!(icacls[2..], ["/inheritance:r", "/grant:r", "you:(OI)(CI)F"]);
+
+        let mut t = host(Os::Windows);
+        t.runner
+            .answer("icacls", &[], Output::fail(5, "Access is denied."));
+        t.ask.push(KEY);
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c.contains(&"up".into())));
+        let left = std::fs::read_dir(t.state_dir()).unwrap();
+        let mut names = left.map(|f| f.unwrap().file_name().into_string().unwrap());
+        assert!(!names.any(|n| n.starts_with("key-")));
     }
 
     #[test]
