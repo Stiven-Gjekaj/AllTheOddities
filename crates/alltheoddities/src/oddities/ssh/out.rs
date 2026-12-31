@@ -22,6 +22,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     }
     let key = full_path(super::key_path(m, ctx), ctx.host.os)?;
     let os = ctx.host.os;
+    let identity = identity(&key, os)?;
     let ssh_dir = ctx.home.join(".ssh");
 
     // 1. The directory. SSH refuses a directory that others can write to.
@@ -61,10 +62,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         "Host github.com".to_owned(),
         "    HostName github.com".to_owned(),
         "    User git".to_owned(),
-        format!(
-            "    IdentityFile {}",
-            key.to_string_lossy().replace('\\', "/")
-        ),
+        format!("    IdentityFile {identity}"),
         "    IdentitiesOnly yes".to_owned(),
         "    AddKeysToAgent yes".to_owned(),
     ];
@@ -132,6 +130,27 @@ fn full_path(key: PathBuf, os: Os) -> Result<PathBuf> {
         return Ok(key);
     }
     Ok(std::path::absolute(&key)?)
+}
+
+/// The path of the key as a value in the config of SSH. Without the quotes, a
+/// space in the path is a fault, and then SSH stops for each host.
+fn identity(key: &Path, os: Os) -> Result<String> {
+    let path = key.to_string_lossy();
+    let path = match os {
+        Os::Windows => path.replace('\\', "/"),
+        _ => path.into_owned(),
+    };
+    // SSH has no safe form for these in a value with quotes.
+    if path.contains(['"', '\\', '\u{fffd}'])
+        || path.contains("${")
+        || path.contains(char::is_control)
+    {
+        bail!(
+            "the config of SSH cannot hold the key path {path:?}. Give another path with \
+             --key. odd changed nothing."
+        );
+    }
+    Ok(format!("\"{}\"", path.replace('%', "%%")))
 }
 
 fn chmod(ctx: &mut Ctx<'_>, mode: &str, path: &Path) -> Result<()> {
@@ -452,10 +471,34 @@ mod tests {
         );
         odd(&mut t, &["--key", r"C:\Users\you\.ssh\id_ed25519"]);
         assert!(
-            config(&t).contains("IdentityFile C:/Users/you/.ssh/id_ed25519"),
+            config(&t).contains("IdentityFile \"C:/Users/you/.ssh/id_ed25519\"\n"),
             "{}",
             config(&t)
         );
+    }
+
+    #[test]
+    fn the_key_path_in_the_config_has_quotes() {
+        for (path, want) in [
+            ("/a b/k", "\"/a b/k\""),
+            ("/a/50%d", "\"/a/50%%d\""),
+            ("/a#b/k", "\"/a#b/k\""),
+        ] {
+            assert_eq!(super::identity(path.as_ref(), Os::Linux).unwrap(), want);
+        }
+        let win = super::identity(r"C:\Users\Ann Lee\k".as_ref(), Os::Windows);
+        assert_eq!(win.unwrap(), "\"C:/Users/Ann Lee/k\"");
+    }
+
+    #[test]
+    fn a_key_path_that_the_config_cannot_hold_stops_before_a_change() {
+        for name in ["a\"b", "a\nHost *", "a${HOME}", r"a\b"] {
+            let mut t = host(Os::Linux);
+            let key = t.dir.path().join(name).to_string_lossy().into_owned();
+            assert_eq!(odd(&mut t, &["--key", &key]), Exit::Failed, "{name}");
+            assert!(t.runner.calls().is_empty(), "{name}");
+            assert!(!t.home().join(".ssh").exists(), "{name}");
+        }
     }
 
     #[test]
