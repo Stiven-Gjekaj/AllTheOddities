@@ -9,6 +9,7 @@ use crate::host::Os;
 use crate::state::{self, Undo};
 
 use super::NAME;
+use super::server::run_ok;
 
 /// The file of the keys that may log in. On Windows, the SSH server reads
 /// the keys of a member of Administrators from one shared file.
@@ -179,10 +180,7 @@ fn protect(ctx: &mut Ctx<'_>, path: &Path) -> Result<()> {
     }
     let dir = path.parent().unwrap_or(path).to_string_lossy().into_owned();
     for (mode, path) in [("700", &dir), ("600", &p)] {
-        let out = ctx.change("chmod", &[mode, path])?;
-        if !out.success() {
-            bail!("chmod {mode} {path} failed: {}", out.reason());
-        }
+        run_ok(ctx, "chmod", &[mode, path])?;
     }
     if others_can_change(&ctx.home) {
         let home = ctx.home.display();

@@ -29,7 +29,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     // 1. The directory. SSH refuses a directory that others can write to.
     ctx.make_dir(&ssh_dir)?;
     if os != Os::Windows {
-        chmod(ctx, "700", &ssh_dir)?;
+        run_ok(ctx, "chmod", &["700", &ssh_dir.to_string_lossy()])?;
     }
     // The key can be in another directory. One that is there can be for other
     // people too, so odd does not change its mode.
@@ -74,7 +74,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         ctx.say(&format!("The GitHub block is in {}.", config.display()));
     }
     if os != Os::Windows {
-        chmod(ctx, "600", &config)?;
+        run_ok(ctx, "chmod", &["600", &config.to_string_lossy()])?;
     }
 
     // 4. The agent.
@@ -152,14 +152,6 @@ fn identity(key: &Path, os: Os) -> Result<String> {
         );
     }
     Ok(format!("\"{}\"", path.replace('%', "%%")))
-}
-
-fn chmod(ctx: &mut Ctx<'_>, mode: &str, path: &Path) -> Result<()> {
-    let out = ctx.change("chmod", &[mode, &path.to_string_lossy()])?;
-    if !out.success() {
-        bail!("chmod {mode} {} failed: {}", path.display(), out.reason());
-    }
-    Ok(())
 }
 
 fn default_comment(ctx: &Ctx<'_>) -> String {
