@@ -61,7 +61,8 @@ impl Oddity for Path {
     }
     fn undo_call(&self, action: &str, arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
         match action {
-            "remove-entry" => windows_remove(arg, ctx),
+            "remove-entry" if ctx.host.os == Os::Windows => windows_remove(arg, ctx),
+            "remove-entry" => fish_remove(arg, ctx),
             _ => bail!("odd path has no undo step named {action}"),
         }
     }
@@ -195,22 +196,55 @@ fn add_to_profile(file: &std::path::Path, dir: &str, ctx: &mut Ctx<'_>) -> Resul
     Ok(())
 }
 
+/// The form in which fish keeps a full path: `fish_add_path` takes out `.`,
+/// `..`, and each slash that is not needed, and follows no link.
+fn fish_form(dir: &str) -> String {
+    let mut parts = Vec::new();
+    for part in dir.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 fn fish_add(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
-    let q = crate::profile::fish_quote(dir);
-    let undo = format!("set -U fish_user_paths (string match -v -- {q} $fish_user_paths)");
+    if !std::path::Path::new(dir).is_dir() {
+        bail!("fish takes only a directory that exists, and {dir} does not exist");
+    }
+    let dir = fish_form(dir);
     state::record(
         ctx,
         NAME,
-        Undo::Run {
-            program: "fish".into(),
-            args: vec!["-c".into(), undo],
+        Undo::Call {
+            action: "remove-entry".into(),
+            arg: dir.clone(),
         },
     )?;
+    let q = crate::profile::fish_quote(&dir);
     let out = ctx.change("fish", &["-c", &format!("fish_add_path -U -- {q}")])?;
     if !out.success() {
         bail!("fish_add_path failed: {}", out.reason());
     }
     ctx.say(&format!("{dir} is on PATH in each new fish shell."));
+    Ok(())
+}
+
+fn fish_remove(dir: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+    // `set` gives the status of the command before it, so `true` comes first.
+    // A global variable of the config hides the universal one.
+    let script = format!(
+        "set -eg fish_user_paths; set -l keep; \
+         for p in $fish_user_paths; test \"$p\" = {}; or set -a keep $p; end; \
+         true; set -U fish_user_paths $keep",
+        crate::profile::fish_quote(&fish_form(dir))
+    );
+    let out = ctx.change("fish", &["-c", &script])?;
+    if !out.success() {
+        bail!("fish could not remove {dir}: {}", out.reason());
+    }
     Ok(())
 }
 
@@ -475,23 +509,54 @@ mod tests {
         assert!(!t.home().join(".profile").exists());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn fish_uses_fish_add_path_and_records_its_undo() {
+    fn fish_adds_and_removes_the_form_that_fish_keeps() {
         let mut t = unix("/usr/bin/fish");
         t.runner.answer("fish", &[], Output::ok(""));
-        odd(&mut t, &["path", "add", "/opt/x"]);
-        let calls = t.runner.calls();
-        assert!(
-            calls[0].iter().any(|a| a.contains("fish_add_path")),
-            "{calls:?}"
+        let dir = t.dir.path().to_string_lossy().into_owned();
+        let q = crate::profile::fish_quote(&fish_form(&dir));
+        assert_eq!(
+            odd(&mut t, &["path", "add", &format!("{dir}/./")]),
+            Exit::Done
         );
-        assert!(calls[0][2].contains("'/opt/x'"), "{calls:?}");
-        let steps = crate::state::steps(&t.ctx(), "path").unwrap();
+        assert_eq!(t.runner.calls()[0][2], format!("fish_add_path -U -- {q}"));
+        assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
+        let script = t.runner.calls()[1][2].clone();
+        assert!(script.contains(&format!("= {q};")), "{script}");
         assert!(
-            steps
-                .iter()
-                .any(|s| matches!(s, crate::state::Undo::Run { program, .. } if program == "fish"))
+            script.ends_with("true; set -U fish_user_paths $keep"),
+            "{script}"
         );
+    }
+
+    #[test]
+    fn fish_refuses_a_dir_that_does_not_exist() {
+        let mut t = unix("/usr/bin/fish");
+        let dir = format!("{}/no", t.dir.path().display());
+        assert_eq!(odd(&mut t, &["path", "add", &dir]), Exit::Failed);
+        assert!(t.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn fish_form_is_the_shortest_path() {
+        assert_eq!(fish_form("/a//b/./c/../d/"), "/a/b/d");
+        assert_eq!(fish_form("/"), "/");
+    }
+
+    #[test]
+    fn undo_of_an_older_record_with_fish_removes_the_dir() {
+        let mut t = unix("/usr/bin/fish");
+        t.runner.answer("fish", &[], Output::ok(""));
+        let old = r"set -U fish_user_paths (string match -v -- '/it\'s/' $fish_user_paths)";
+        let step = Undo::Run {
+            program: "fish".into(),
+            args: vec!["-c".into(), old.into()],
+        };
+        state::record(&mut t.ctx(), NAME, step).unwrap();
+        assert_eq!(odd(&mut t, &["path", "--undo"]), Exit::Done);
+        let script = t.runner.calls()[0][2].clone();
+        assert!(script.contains(r"= '/it\'s';"), "{script}");
     }
 
     const USER_PATH: &str = r"%USERPROFILE%\bin;C:\Tools";

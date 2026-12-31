@@ -186,10 +186,34 @@ fn upgrade(old: Vec<Undo>, oddity: &str) -> Vec<Undo> {
                 made: true,
             }),
             Undo::RemoveBlock { path, name, .. } if has_block(&new, path, name) => {}
+            Undo::Run { program, args } if program == "fish" => new.push(
+                // The command of those versions fails after it did its work.
+                match args.get(1).and_then(|a| old_fish_dir(a)) {
+                    Some(arg) => Undo::Call {
+                        action: "remove-entry".into(),
+                        arg,
+                    },
+                    None => step.clone(),
+                },
+            ),
             _ => new.push(step.clone()),
         }
     }
     new
+}
+
+/// The directory in the undo command of `odd path` for fish, in version
+/// 2026.12.1 and older.
+fn old_fish_dir(script: &str) -> Option<String> {
+    let quoted = script
+        .strip_prefix("set -U fish_user_paths (string match -v -- '")?
+        .strip_suffix("' $fish_user_paths)")?;
+    let mut dir = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        dir.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    Some(dir)
 }
 
 /// True when the steps remove the block `name` from the file already.
