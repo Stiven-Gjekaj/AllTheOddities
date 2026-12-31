@@ -2,46 +2,39 @@
 //!
 //! The block starts with `# >>> odd <name> >>>` and ends with
 //! `# <<< odd <name> <<<`. `odd` changes only the lines between, so it never
-//! touches a line that the person wrote. It keeps the line ends of the file.
+//! touches a line that the person wrote. Each line keeps its own line end.
 
-/// The lines of a text, its line end, and whether it ends with a line end.
-struct Lines {
-    lines: Vec<String>,
-    eol: &'static str,
-    final_eol: bool,
+/// The lines of a text, each with its own line end. The last line can have
+/// none.
+struct Lines(Vec<String>);
+
+/// The line end of one line: `\r\n`, `\n`, or nothing.
+fn eol(line: &str) -> &str {
+    &line[bare(line).len()..]
+}
+
+/// A line with no line end.
+fn bare(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+fn is_blank(line: &str) -> bool {
+    bare(line).is_empty()
 }
 
 impl Lines {
     fn parse(text: &str) -> Lines {
-        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        if text.is_empty() {
-            return Lines {
-                lines: Vec::new(),
-                eol,
-                final_eol: true,
-            };
-        }
-        let mut lines: Vec<String> = text.split(eol).map(str::to_owned).collect();
-        let final_eol = text.ends_with(eol);
-        if final_eol {
-            lines.pop();
-        }
-        Lines {
-            lines,
-            eol,
-            final_eol,
-        }
+        Lines(text.split_inclusive('\n').map(str::to_owned).collect())
     }
 
-    fn join(&self) -> String {
-        if self.lines.is_empty() {
-            return String::new();
+    /// The line end that most of the lines have.
+    fn main_eol(&self) -> &'static str {
+        let crlf = self.0.iter().filter(|l| l.ends_with("\r\n")).count();
+        if crlf * 2 > self.0.len() {
+            "\r\n"
+        } else {
+            "\n"
         }
-        let mut text = self.lines.join(self.eol);
-        if self.final_eol {
-            text.push_str(self.eol);
-        }
-        text
     }
 
     /// The first and the last line of the block, both markers included. The
@@ -50,21 +43,24 @@ impl Lines {
     /// of the person.
     fn find(&self, name: &str, comment: &str) -> Option<(usize, usize)> {
         let (open, close) = markers(name, comment);
-        let first = self.lines.iter().position(|l| l.trim() == open)?;
-        let end = self.lines[first..].iter().position(|l| l.trim() == close)? + first;
-        let start = self.lines[..end].iter().rposition(|l| l.trim() == open)?;
+        let first = self.0.iter().position(|l| l.trim() == open)?;
+        let end = self.0[first..].iter().position(|l| l.trim() == close)? + first;
+        let start = self.0[..end].iter().rposition(|l| l.trim() == open)?;
         Some((start, end))
     }
 
-    fn append(&mut self, block: Vec<String>) {
+    fn append(&mut self, block: Vec<String>, end: &str) {
         // After a final line end, a blank line sets the block apart. With no
         // final line end, the block starts on the next line, so remove can
         // give back the text exactly.
-        if !self.lines.is_empty() && self.final_eol {
-            self.lines.push(String::new());
+        if let Some(last) = self.0.last_mut() {
+            if last.ends_with('\n') {
+                self.0.push(end.to_owned());
+            } else {
+                last.push_str(end);
+            }
         }
-        self.lines.extend(block);
-        self.final_eol = true;
+        self.0.extend(block);
     }
 }
 
@@ -75,11 +71,12 @@ fn markers(name: &str, comment: &str) -> (String, String) {
     )
 }
 
-fn block_lines(name: &str, body: &str, comment: &str) -> Vec<String> {
+fn block_lines(name: &str, body: &str, comment: &str, end: &str) -> Vec<String> {
     let (open, close) = markers(name, comment);
     std::iter::once(open)
         .chain(body.lines().map(str::to_owned))
         .chain(std::iter::once(close))
+        .map(|line| line + end)
         .collect()
 }
 
@@ -100,15 +97,22 @@ pub fn upsert_before(
     before: &dyn Fn(&str) -> bool,
 ) -> String {
     let mut l = Lines::parse(text);
-    let block = block_lines(name, body, comment);
+    let main = l.main_eol();
+    let block = |end: &str| block_lines(name, body, comment, end);
     if let Some((start, end)) = l.find(name, comment) {
-        l.lines.splice(start..=end, block);
-    } else if let Some(at) = l.lines.iter().position(|line| before(line)) {
-        l.lines.splice(at..at, block);
+        let mut new = block(eol(&l.0[start]));
+        if let Some(last) = new.last_mut()
+            && !l.0[end].ends_with('\n')
+        {
+            last.truncate(last.len() - eol(last).len());
+        }
+        l.0.splice(start..=end, new);
+    } else if let Some(at) = l.0.iter().position(|line| before(bare(line))) {
+        l.0.splice(at..at, block(main));
     } else {
-        l.append(block);
+        l.append(block(main), main);
     }
-    l.join()
+    l.0.concat()
 }
 
 /// Removes the block `name`, and the blank line that [`upsert`] put before
@@ -118,24 +122,25 @@ pub fn remove(text: &str, name: &str, comment: &str) -> String {
     let Some((start, end)) = l.find(name, comment) else {
         return text.to_owned();
     };
-    let at_end = end + 1 == l.lines.len();
-    l.lines.drain(start..=end);
+    let at_end = end + 1 == l.0.len();
+    l.0.drain(start..=end);
     if at_end && start > 0 {
-        if l.lines[start - 1].is_empty() {
-            l.lines.pop();
-            l.final_eol = true;
+        let last = &mut l.0[start - 1];
+        if is_blank(last) {
+            l.0.pop();
         } else {
-            l.final_eol = false;
+            last.truncate(last.len() - eol(last).len());
         }
     }
-    l.join()
+    l.0.concat()
 }
 
 /// The lines between the markers of the block `name`, if the text has it.
 pub fn body(text: &str, name: &str, comment: &str) -> Option<String> {
     let l = Lines::parse(text);
     let (start, end) = l.find(name, comment)?;
-    Some(l.lines[start + 1..end].join("\n"))
+    let lines: Vec<&str> = l.0[start + 1..end].iter().map(|line| bare(line)).collect();
+    Some(lines.join("\n"))
 }
 
 /// True when the text has the block `name`.
@@ -235,6 +240,33 @@ mod tests {
             "{three}"
         );
         assert_eq!(remove(&three, "x", "#"), cut);
+    }
+
+    #[test]
+    fn a_line_with_another_line_end_does_not_hide_the_block() {
+        for (text, other) in [("a\n", "b\r\n"), ("a\r\nb\r\n", "c\n")] {
+            let mixed = upsert(text, "x", "one", "#") + other;
+            assert!(contains(&mixed, "x", "#"), "{mixed:?}");
+            let again = upsert(&mixed, "x", "two", "#");
+            assert_eq!(again, mixed.replace("one", "two"));
+            assert_eq!(body(&again, "x", "#"), Some("two".to_owned()));
+            let left = remove(&again, "x", "#");
+            assert!(left.starts_with(text) && left.ends_with(other), "{left:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_block_takes_the_most_frequent_line_end() {
+        let out = upsert("a\r\nb\nc\n", "x", "one", "#");
+        assert!(out.starts_with("a\r\nb\nc\n"), "{out:?}");
+        assert!(out.ends_with(">>>\none\n# <<< odd x <<<\n"), "{out:?}");
+    }
+
+    #[test]
+    fn a_block_with_no_final_line_end_keeps_that_end() {
+        let text = upsert("a\n", "x", "one", "#");
+        let new = upsert(text.trim_end(), "x", "two", "#");
+        assert_eq!(new, text.trim_end().replace("one", "two"));
     }
 }
 
