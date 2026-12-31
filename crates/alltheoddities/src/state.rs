@@ -257,6 +257,8 @@ fn save(ctx: &mut Ctx<'_>, path: &Path, file: &File) -> Result<()> {
     }
     if let Some(dir) = path.parent() {
         ctx.make_private_dir(dir)?;
+        // A run of an older odd under sudo can have made it for root.
+        ctx.give_to_person(dir);
     }
     let new = path.with_extension("json.new");
     let text = serde_json::to_string_pretty(file)?;
@@ -814,6 +816,18 @@ mod tests {
             .find(|c| c[0] == "chown")
             .unwrap();
         assert_eq!(call, vec!["chown", "-R", "you", &top.to_string_lossy()]);
+    }
+
+    #[test]
+    fn under_sudo_a_folder_that_root_made_goes_to_the_person() {
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.state_dir()).unwrap();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        record(&mut t.ctx(), "x", run("a", "1")).unwrap();
+        let dir = t.state_dir().to_string_lossy().into_owned();
+        let want = ["chown", "-R", "you", &dir].map(String::from).to_vec();
+        assert!(t.runner.calls().contains(&want), "{:?}", t.runner.calls());
     }
 
     #[test]
