@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -60,11 +61,8 @@ impl Oddity for Hosts {
             .collect();
         match m.subcommand() {
             Some(("add", a)) => {
-                let ip = a.get_one::<String>("ip").cloned().unwrap_or_default();
-                let names: Vec<String> = a
-                    .get_many::<String>("names")
-                    .map(|v| v.cloned().collect())
-                    .unwrap_or_default();
+                let ip = cli::text(a, "ip");
+                let names = cli::texts(a, "names");
                 if ip.parse::<std::net::IpAddr>().is_err() {
                     ctx.say(&format!("{ip} is not an IP address."));
                     return Ok(Exit::Usage);
@@ -91,7 +89,7 @@ impl Oddity for Hosts {
                 }
             }
             Some(("remove", a)) => {
-                let name = a.get_one::<String>("name").cloned().unwrap_or_default();
+                let name = cli::text(a, "name");
                 if !lines.iter().any(|(_, ns)| has(ns, &name)) {
                     ctx.say(&format!("odd did not add {name}."));
                     return Ok(Exit::Done);

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli::text;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -59,7 +60,7 @@ impl Oddity for Git {
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("add", a)) => {
-                let get = |k: &str| a.get_one::<String>(k).cloned().unwrap_or_default();
+                let get = |k: &str| text(a, k);
                 add(
                     ctx,
                     &get("folder"),

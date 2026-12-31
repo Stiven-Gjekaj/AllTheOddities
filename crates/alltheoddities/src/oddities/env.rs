@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use clap::{Arg, ArgMatches, Command};
 
+use crate::cli::text;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -42,8 +43,8 @@ impl Oddity for Env {
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("set", a)) => {
-                let name = a.get_one::<String>("name").cloned().unwrap_or_default();
-                let value = a.get_one::<String>("value").cloned().unwrap_or_default();
+                let name = text(a, "name");
+                let value = text(a, "value");
                 if !valid_name(&name) {
                     ctx.say(&format!(
                         "{name} is not a name for a variable. Use letters, digits and _, and not a digit first."
@@ -54,7 +55,7 @@ impl Oddity for Env {
                 Ok(Exit::Done)
             }
             Some(("unset", a)) => {
-                let name = a.get_one::<String>("name").cloned().unwrap_or_default();
+                let name = text(a, "name");
                 unset(ctx, &name)?;
                 Ok(Exit::Done)
             }

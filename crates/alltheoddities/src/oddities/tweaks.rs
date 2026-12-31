@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli::texts;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -172,10 +173,7 @@ impl Oddity for Tweaks {
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("apply", a)) => {
-                let only: Vec<String> = a
-                    .get_many::<String>("only")
-                    .map(|v| v.cloned().collect())
-                    .unwrap_or_default();
+                let only = texts(a, "only");
                 apply(ctx, &only, a.get_flag("user-only"))
             }
             _ => {

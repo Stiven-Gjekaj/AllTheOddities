@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli::texts;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::{Os, local_app_data};
@@ -61,10 +62,7 @@ impl Oddity for Devcert {
         ctx.host.os != Os::Windows
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
-        let names: Vec<String> = m
-            .get_many::<String>("names")
-            .map(|v| v.cloned().collect())
-            .unwrap_or_default();
+        let names = texts(m, "names");
         let openssl = openssl(ctx)?;
         let dir = dir(ctx);
         let was_open = dir.join("ca.key").exists() && is_open(&dir);

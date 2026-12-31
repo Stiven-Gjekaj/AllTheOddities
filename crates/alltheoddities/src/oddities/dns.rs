@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli::texts;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -88,10 +89,7 @@ impl Oddity for Dns {
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         let want: Option<Vec<String>> = match m.subcommand() {
             Some(("set", a)) => {
-                let words: Vec<String> = a
-                    .get_many::<String>("servers")
-                    .map(|v| v.cloned().collect())
-                    .unwrap_or_default();
+                let words = texts(a, "servers");
                 match servers(&words) {
                     Ok(list) => Some(list),
                     Err(why) => {

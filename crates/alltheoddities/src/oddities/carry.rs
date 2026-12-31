@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli::{text, texts};
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -52,11 +53,8 @@ impl Oddity for Carry {
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("send", a)) => {
-                let computer = a.get_one::<String>("computer").cloned().unwrap_or_default();
-                let files: Vec<String> = a
-                    .get_many::<String>("files")
-                    .map(|v| v.cloned().collect())
-                    .unwrap_or_default();
+                let computer = text(a, "computer");
+                let files = texts(a, "files");
                 send(ctx, &computer, &files)?;
                 Ok(Exit::Done)
             }

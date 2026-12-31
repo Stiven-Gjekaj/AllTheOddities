@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::{Arg, ArgMatches, Command, value_parser};
 
+use crate::cli::text;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -55,7 +56,7 @@ impl Oddity for Share {
         false
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
-        let path = m.get_one::<String>("path").cloned().unwrap_or_default();
+        let path = text(m, "path");
         let root =
             std::fs::canonicalize(&path).with_context(|| format!("{path} does not exist"))?;
         let port = m.get_one::<u16>("port").copied().unwrap_or(0);

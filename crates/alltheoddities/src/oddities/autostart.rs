@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::{Arg, ArgMatches, Command};
 
+use crate::cli::{text, texts};
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -58,22 +59,19 @@ impl Oddity for Autostart {
         }
         match m.subcommand() {
             Some(("add", a)) => {
-                let name = a.get_one::<String>("name").cloned().unwrap_or_default();
+                let name = text(a, "name");
                 if !valid(&name) {
                     ctx.say(&format!(
                         "{name} is not a name for odd autostart. Use letters, digits, - and _."
                     ));
                     return Ok(Exit::Usage);
                 }
-                let command: Vec<String> = a
-                    .get_many::<String>("command")
-                    .map(|v| v.cloned().collect())
-                    .unwrap_or_default();
+                let command = texts(a, "command");
                 add(ctx, &name, &command)?;
                 Ok(Exit::Done)
             }
             Some(("remove", a)) => {
-                let name = a.get_one::<String>("name").cloned().unwrap_or_default();
+                let name = text(a, "name");
                 if !valid(&name) {
                     return Ok(Exit::Usage);
                 }

@@ -1,6 +1,6 @@
 //! The shape of the command line.
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::oddity::Oddity;
 
@@ -30,6 +30,18 @@ fn common(cmd: Command) -> Command {
             .action(ArgAction::SetTrue)
             .help("Revert the changes that the last runs of this oddity recorded"),
     )
+}
+
+/// The text of an argument. Empty when the person did not give it.
+pub fn text(m: &ArgMatches, id: &str) -> String {
+    m.get_one::<String>(id).cloned().unwrap_or_default()
+}
+
+/// Each text of an argument that can come more than one time.
+pub fn texts(m: &ArgMatches, id: &str) -> Vec<String> {
+    m.get_many::<String>(id)
+        .map(|v| v.cloned().collect())
+        .unwrap_or_default()
 }
 
 /// The command line of `odd`, with one subcommand for each oddity.

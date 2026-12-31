@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use clap::{Arg, ArgMatches, Command};
 
+use crate::cli::text;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
@@ -51,19 +52,11 @@ impl Oddity for Path {
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         match m.subcommand() {
             Some(("add", a)) => {
-                let dir = a
-                    .get_one::<String>("dir")
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                add(dir, ctx)?;
+                add(&text(a, "dir"), ctx)?;
                 Ok(Exit::Done)
             }
             Some(("remove", a)) => {
-                let dir = a
-                    .get_one::<String>("dir")
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                self.remove(dir, ctx)?;
+                self.remove(&text(a, "dir"), ctx)?;
                 Ok(Exit::Done)
             }
             Some(("list", _)) => {

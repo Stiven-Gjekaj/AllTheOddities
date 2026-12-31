@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
+use crate::cli::texts;
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::{Os, local_app_data};
@@ -51,10 +52,7 @@ impl Oddity for CachePurge {
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         let mut caches = known(ctx);
-        let only: Vec<String> = m
-            .get_many::<String>("only")
-            .map(|v| v.cloned().collect())
-            .unwrap_or_default();
+        let only = texts(m, "only");
         for name in &only {
             let Some((_, path)) = caches.iter().find(|(n, _)| n == name) else {
                 let names: Vec<&str> = caches.iter().map(|(n, _)| *n).collect();
