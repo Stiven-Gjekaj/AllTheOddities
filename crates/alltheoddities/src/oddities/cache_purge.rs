@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
@@ -94,17 +94,29 @@ impl Oddity for CachePurge {
             let take = m.get_flag("all")
                 || !only.is_empty()
                 || ctx.ask.yes_no(&format!("Delete {line}?"), false);
-            if take {
-                match ctx.remove_dir(path) {
-                    Ok(()) => {
-                        ctx.done(&format!("Deleted {name}: {}", human(bytes)));
-                        freed += bytes;
-                    }
-                    Err(e) => {
-                        failed = true;
-                        ctx.say(&format!("odd did not delete all of {name}: {e:#}"));
-                        freed += bytes.saturating_sub(size(path).0);
-                    }
+            if !take {
+                continue;
+            }
+            let shared = *name == "pnpm";
+            let result = match shared {
+                true => prune_pnpm(ctx, path),
+                false => ctx.remove_dir(path),
+            };
+            let gone = match (ctx.dry_run, shared) {
+                (true, true) => 0,
+                (true, false) => bytes,
+                _ => bytes.saturating_sub(size(path).0),
+            };
+            freed += gone;
+            match result {
+                Ok(()) if shared => ctx.done(&format!(
+                    "Deleted {} of pnpm. The other packages can be in use.",
+                    human(gone)
+                )),
+                Ok(()) => ctx.done(&format!("Deleted {name}: {}", human(gone))),
+                Err(e) => {
+                    failed = true;
+                    ctx.say(&format!("odd did not delete all of {name}: {e:#}"));
                 }
             }
         }
@@ -118,6 +130,26 @@ impl Oddity for CachePurge {
         }
         Ok(if failed { Exit::Failed } else { Exit::Done })
     }
+}
+
+/// Deletes the packages that nothing uses from the store of pnpm. The global
+/// tools and some projects have links into the store, so it is more than a
+/// cache, and only pnpm knows which packages are in use.
+fn prune_pnpm(ctx: &mut Ctx<'_>, store: &Path) -> Result<()> {
+    if !ctx.runner.on_path("pnpm") {
+        bail!("only pnpm can tell which packages are in use, and it is not on PATH");
+    }
+    let store = store.to_string_lossy();
+    let prune = ["store", "prune", "--store-dir", &store];
+    let out = match ctx.host.os {
+        // On Windows, pnpm can be a .cmd file.
+        Os::Windows => ctx.change("cmd", &[&["/c", "pnpm"], &prune[..]].concat())?,
+        _ => ctx.change("pnpm", &prune)?,
+    };
+    if !out.success() {
+        bail!("pnpm store prune failed: {}", out.reason());
+    }
+    Ok(())
 }
 
 /// The caches of this host, by name. Not each one exists.
@@ -205,6 +237,7 @@ mod tests {
     use super::*;
     use crate::host::Os;
     use crate::oddity::dispatch;
+    use crate::run::Output;
     use crate::testing::TestCtx;
 
     fn odd(t: &mut TestCtx, args: &[&str]) -> Exit {
@@ -374,5 +407,35 @@ mod tests {
         let out = t.output();
         assert!(out.contains("not delete all of npm"), "{out}");
         assert!(out.contains("Freed 20 B"), "{out}");
+    }
+
+    #[test]
+    fn pnpm_deletes_only_what_nothing_uses() {
+        let mut t = TestCtx::new(Os::Linux);
+        let store = fill(&t, ".local/share/pnpm/store", 10);
+        std::fs::write(store.join("old"), [1; 30]).unwrap();
+        t.runner.with_path(&["pnpm"]);
+        t.runner.answer("pnpm", &["store", "prune"], Output::ok(""));
+        let old = store.join("old");
+        t.runner
+            .effect("pnpm", move |_| std::fs::remove_file(&old).unwrap());
+        assert_eq!(odd(&mut t, &["--all", "--dry-run"]), Exit::Done);
+        assert!(t.output().contains("would run: pnpm store prune"));
+        assert!(t.runner.calls().is_empty());
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Done);
+        assert!(store.join("x/blob").exists());
+        assert!(t.output().contains("Freed 30 B"), "{}", t.output());
+        let dir = store.to_string_lossy().into_owned();
+        assert_eq!(t.runner.calls()[0][3..], ["--store-dir".into(), dir]);
+    }
+
+    #[test]
+    fn with_no_pnpm_its_store_stays() {
+        let mut t = TestCtx::new(Os::Linux);
+        let store = fill(&t, ".local/share/pnpm/store", 10);
+        let pip = fill(&t, ".cache/pip", 20);
+        assert_eq!(odd(&mut t, &["--all"]), Exit::Failed);
+        assert!(store.join("x/blob").exists() && !pip.exists());
+        assert!(t.output().contains("not on PATH"), "{}", t.output());
     }
 }
