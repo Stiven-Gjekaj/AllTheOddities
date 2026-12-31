@@ -13,6 +13,7 @@
 set -eu
 
 repo=https://github.com/Stiven-Gjekaj/AllTheOddities
+script=https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh
 if [ -n "${ODD_BASE_URL:-}" ]; then
     base=$ODD_BASE_URL # for the tests only
 elif [ -n "${ODD_VERSION:-}" ]; then
@@ -48,6 +49,27 @@ sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 
+# An argument as the shell reads it back.
+quote() {
+    case "$1" in
+        '' | *[!A-Za-z0-9_./:=@%+,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# The odd of a run that installs nothing is gone after it, so the line that odd
+# prints cannot work.
+say_run_again() {
+    get="curl -fsSL"
+    command -v curl >/dev/null 2>&1 || get="wget -qO-"
+    line="$get $script | sudo"
+    [ -z "${ODD_VERSION:-}" ] || line="$line env ODD_VERSION=$(quote "$ODD_VERSION")"
+    line="$line sh -s --"
+    for arg in "$@"; do line="$line $(quote "$arg")"; done
+    echo "odd is not installed, so use this line to run it again:"
+    printf '%s\n' "$line"
+}
+
 tmp=$(mktemp -d)
 new=$tmp/odd.new
 trap 'rm -rf "$tmp" "$new"' EXIT
@@ -72,6 +94,8 @@ if [ $# -gt 0 ]; then
     else
         "$tmp/odd" "$@" || status=$?
     fi
+    # 3: odd needs an administrator.
+    if [ "$status" = 3 ]; then say_run_again "$@"; fi
     exit "$status"
 fi
 

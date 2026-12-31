@@ -44,6 +44,22 @@ out=$(cat "$root/install.sh" | HOME="$home" sh -s -- ssh --out 2>&1) || fail "ru
 echo "$out" | grep -q "fake odd: ssh --out" || fail "odd did not run with the arguments: $out"
 [ ! -e "$home/.local/bin/odd" ] || fail "run once installed odd"
 
+# run_once_says_how_to_run_again_as_an_administrator
+mkdir "$release/admin"
+for t in x86_64-apple-darwin aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    printf '#!/bin/sh\nexit 3\n' > "$release/admin/odd-$t"
+    echo "$(sum "$release/admin/odd-$t")  odd-$t" >> "$release/admin/SHA256SUMS"
+done
+home="$work/home6"; mkdir -p "$home"
+status=0
+out=$(HOME="$home" ODD_VERSION=v1 ODD_BASE_URL="$ODD_BASE_URL/admin" sh "$root/install.sh" hosts add "it's a b" '' 2>&1) || status=$?
+[ "$status" = 3 ] || fail "run once exited $status, not 3: $out"
+echo "$out" | grep -qF "/install.sh | sudo env ODD_VERSION=v1 sh -s -- hosts add 'it'\\''s a b' ''" || fail "no line to run again: $out"
+# The shell must read the line back as the same arguments.
+line=$(echo "$out" | sed -n 's/.* sh -s -- //p')
+eval "set -- $line"
+[ $# = 4 ] && [ "$3" = "it's a b" ] && [ -z "$4" ] || fail "the line has other arguments: $line"
+
 # a_new_odd_that_does_not_run_keeps_the_old_one
 # Another folder holds this release, because the checksum must be correct.
 mkdir "$release/broken"
