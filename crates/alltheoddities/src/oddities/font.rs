@@ -108,6 +108,15 @@ fn unpack(ctx: &mut Ctx<'_>, archive: &Path, work: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// The steps for an archive in dry-run. Its fonts have no names before `tar`
+/// unpacks it.
+fn would_unpack(ctx: &mut Ctx<'_>, archive: &Path, work: &Path) -> Result<()> {
+    unpack(ctx, archive, work)?;
+    let dir = fonts_dir(ctx);
+    ctx.say(&format!("would copy each font to: {}", dir.display()));
+    Ok(())
+}
+
 fn install(ctx: &mut Ctx<'_>, arg: &str, work: &Path) -> Result<()> {
     let nerd_name = !arg.contains(['/', '\\', '.']);
     let source: PathBuf = if nerd_name {
@@ -117,15 +126,20 @@ fn install(ctx: &mut Ctx<'_>, arg: &str, work: &Path) -> Result<()> {
             format!("{arg}.zip")
         };
         let url = format!("{NERD}/{file}");
+        if ctx.dry_run {
+            ctx.say(&format!("would download: {url}"));
+            return would_unpack(ctx, &work.join(&file), work);
+        }
         ctx.say(&format!("Downloading {url}"));
         let bytes = ctx.http.get_bytes(&url)?;
         let archive = work.join(&file);
         ctx.make_dir(work)?;
-        if !ctx.dry_run {
-            std::fs::write(&archive, bytes)?;
-        }
+        std::fs::write(&archive, bytes)?;
         unpack(ctx, &archive, work)?
     } else if is_archive(arg) {
+        if ctx.dry_run {
+            return would_unpack(ctx, Path::new(arg), work);
+        }
         unpack(ctx, Path::new(arg), work)?
     } else {
         PathBuf::from(arg)
@@ -177,12 +191,12 @@ fn install(ctx: &mut Ctx<'_>, arg: &str, work: &Path) -> Result<()> {
         ctx.change("fc-cache", &["-f"])?;
     }
     let skipped = fonts.len() - added;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "{added} font file(s) are in {}. {skipped} were there already.",
         dir.display()
     ));
     if added > 0 {
-        ctx.say("Restart an app to see a new font in it.");
+        ctx.done("Restart an app to see a new font in it.");
     }
     Ok(())
 }
@@ -319,5 +333,18 @@ mod tests {
         assert_eq!(odd(&mut t, &["/x/mine.zip"]), Exit::Done);
         assert!(t.home().join("Library/Fonts/Mono-Regular.ttf").exists());
         assert!(!t.home().join("Library/Fonts/Other.ttf").exists());
+    }
+
+    #[test]
+    fn a_dry_run_downloads_and_unpacks_nothing() {
+        // The fake network has no page, and the fake runner has no answer.
+        for (font, step) in [("Hack", "Hack.zip"), ("/x/mine.zip", "tar -xf /x/mine.zip")] {
+            let mut t = TestCtx::new(Os::MacOs);
+            assert_eq!(odd(&mut t, &[font, "--dry-run"]), Exit::Done);
+            let out = t.output();
+            assert!(out.contains(step) && out.contains("would copy"), "{out}");
+            assert!(!out.contains("Restart"), "{out}");
+            assert!(!t.state_dir().exists());
+        }
     }
 }
