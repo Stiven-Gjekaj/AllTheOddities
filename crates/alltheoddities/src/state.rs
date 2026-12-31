@@ -301,7 +301,8 @@ fn answer(ctx: &Ctx<'_>, query: &[String]) -> Result<String> {
 /// records how to put it back. `query` is the command that reads the value,
 /// `undo` is the program and its arguments that set the old value, and
 /// `change` makes the change. Undo then keeps a value that the person set
-/// later. Prefer it to an [`Undo::Run`] step.
+/// later. Prefer it to an [`Undo::Run`] step. The query must show the new value
+/// at once: for a value that changes at the next restart, record a `Run`.
 pub fn change_value(
     ctx: &mut Ctx<'_>,
     oddity: &str,

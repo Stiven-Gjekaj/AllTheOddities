@@ -109,14 +109,15 @@ fn show(ctx: &mut Ctx<'_>) -> Result<()> {
 
 fn macos(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     for key in MAC_KEYS {
-        if let Some(old) = first_line(ctx, "scutil", &["--get", key]) {
-            let undo = Undo::Run {
-                program: "scutil".into(),
-                args: vec!["--set".into(), key.into(), old],
-            };
-            state::record(ctx, NAME, undo)?;
+        let mut set = |ctx: &mut Ctx<'_>| ok(ctx, "scutil", &["--set", key, name]);
+        let get = ["scutil", "--get", key];
+        match first_line(ctx, get[0], &get[1..]) {
+            Some(old) => {
+                let undo = ("scutil", vec!["--set".into(), key.into(), old]);
+                state::change_value(ctx, NAME, &get, undo, &mut set)?;
+            }
+            None => set(ctx)?,
         }
-        ok(ctx, "scutil", &["--set", key, name])?;
     }
     ctx.say(&format!("The computer is {name}."));
     Ok(())
@@ -124,14 +125,14 @@ fn macos(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
 
 fn linux(ctx: &mut Ctx<'_>, name: &str) -> Result<()> {
     let old = first_line(ctx, "hostnamectl", &["--static"]);
-    if let Some(old) = &old {
-        let undo = Undo::Run {
-            program: "hostnamectl".into(),
-            args: vec!["set-hostname".into(), old.clone()],
-        };
-        state::record(ctx, NAME, undo)?;
+    let mut set = |ctx: &mut Ctx<'_>| ok(ctx, "hostnamectl", &["set-hostname", name]);
+    match &old {
+        Some(old) => {
+            let undo = ("hostnamectl", vec!["set-hostname".into(), old.clone()]);
+            state::change_value(ctx, NAME, &["hostnamectl", "--static"], undo, &mut set)?;
+        }
+        None => set(ctx)?,
     }
-    ok(ctx, "hostnamectl", &["set-hostname", name])?;
     // Debian and its family name the computer in /etc/hosts too. An old
     // name there makes sudo wait for a lookup.
     let hosts = ctx.sys_path("/etc/hosts");
@@ -279,5 +280,35 @@ mod tests {
             .answer("hostnamectl", &["--static"], Output::ok("box\n"));
         assert_eq!(odd(&mut t, &[]), Exit::Done);
         assert!(t.output().contains("box"));
+    }
+
+    #[test]
+    fn undo_keeps_a_name_that_the_person_set_later() {
+        let hosts: [(Os, &str, &[&str], &str); 2] = [
+            (Os::MacOs, "scutil", &["--get"], "--set"),
+            (Os::Linux, "hostnamectl", &["--static"], "set-hostname"),
+        ];
+        for (os, program, get, set) in hosts {
+            let mut t = TestCtx::new(os);
+            t.runner.answer(program, &[], Output::ok(""));
+            t.runner.answer(program, get, Output::ok("old\n"));
+            odd(&mut t, &["studio"]);
+            t.runner.answer(program, get, Output::ok("mine\n"));
+            let before = t.runner.calls().len();
+            assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+            let calls = t.runner.calls().split_off(before);
+            assert!(!calls.iter().any(|c| c[1] == set), "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn undo_on_windows_works_after_the_restart() {
+        // The name is a new one only after the restart.
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer("hostname", &[], Output::ok("OLD-PC\r\n"));
+        t.runner.answer("powershell", &[], Output::ok(""));
+        odd(&mut t, &["new-pc"]);
+        t.runner.answer("hostname", &[], Output::ok("NEW-PC\r\n"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
     }
 }
