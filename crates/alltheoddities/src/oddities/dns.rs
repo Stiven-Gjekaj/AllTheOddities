@@ -187,133 +187,139 @@ struct Network {
 
 fn network(ctx: &Ctx<'_>) -> Result<Network> {
     match ctx.host.os {
-        Os::MacOs => {
-            let route = ctx.query("route", &["-n", "get", "default"])?;
-            let Some(dev) = route.stdout.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("interface:")
-                    .map(|v| v.trim().to_owned())
-            }) else {
-                bail!("this Mac has no default route, so odd cannot find the network in use");
-            };
-            let order = ctx.query("networksetup", &["-listnetworkserviceorder"])?;
-            let Some(service) = service_of(&order.stdout, &dev) else {
-                bail!("odd cannot find the network service of {dev}");
-            };
-            let now = ctx.query("networksetup", &["-getdnsservers", &service])?;
-            if !now.success() {
-                bail!(
-                    "odd could not read the servers of {service}: {}",
-                    now.reason()
-                );
-            }
-            let servers: Vec<String> = now
-                .stdout
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.parse::<std::net::IpAddr>().is_ok())
-                .map(str::to_owned)
-                .collect();
-            Ok(Network {
-                query: cmd("networksetup", &["-getdnsservers", &service]),
-                undo: set_line(ctx.host.os, &service, &servers),
-                id: service.clone(),
-                label: service,
-                servers,
-                dhcp: true,
-            })
-        }
-        Os::Linux => {
-            if !ctx.runner.on_path("nmcli") {
-                bail!(
-                    "odd dns needs NetworkManager on Linux, and this host has no nmcli. It changed nothing"
-                );
-            }
-            let route = ctx.query("ip", &["route", "show", "default"])?;
-            let Some(dev) = route_device(&route.stdout) else {
-                bail!("this host has no default route, so odd cannot find the network in use");
-            };
-            let active = ctx.query(
-                "nmcli",
-                &["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"],
-            )?;
-            let conn = active.stdout.lines().find_map(|l| {
-                let (name, d) = l.rsplit_once(':')?;
-                (d == dev).then(|| name.replace("\\:", ":"))
-            });
-            let Some(conn) = conn else {
-                bail!("NetworkManager does not manage {dev}");
-            };
-            let query = cmd(
-                "nmcli",
-                &[
-                    "-g",
-                    "ipv4.method,ipv4.dns,ipv4.ignore-auto-dns",
-                    "connection",
-                    "show",
-                    &conn,
-                ],
-            );
-            let now = run(ctx, &query)?;
-            let mut lines = now.lines().map(str::trim);
-            let mut next = || lines.next().unwrap_or_default();
-            let (method, dns, ignore) = (next(), next(), next());
-            // Only DHCP gives servers that `ignore-auto-dns` can ignore. A
-            // connection with a static address uses `ipv4.dns` alone.
-            let dhcp = method == "auto";
-            let servers = if dhcp && ignore != "yes" {
-                Vec::new()
-            } else {
-                dns.split([',', ' '])
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            };
-            let ignore = if ignore == "yes" { "yes" } else { "no" };
-            Ok(Network {
-                undo: nmcli_modify(&conn, dns, ignore),
-                query,
-                id: conn.clone(),
-                label: conn,
-                servers,
-                dhcp,
-            })
-        }
-        Os::Windows => {
-            let out = ctx.query("powershell", &["-NoProfile", "-Command", WINDOWS_ROUTE])?;
-            let line = out.stdout.lines().next().unwrap_or("").trim().to_owned();
-            let Some((index, guid)) = line.split_once('|') else {
-                bail!("odd cannot find the network in use: {}", out.reason());
-            };
-            // With no default route, the answer is only the separator.
-            if index.parse::<u32>().is_err() {
-                bail!("this computer has no default route, so odd cannot find the network in use");
-            }
-            let is_guid = |c: char| c.is_ascii_hexdigit() || "{-}".contains(c);
-            if guid.is_empty() || !guid.chars().all(is_guid) {
-                bail!("odd cannot find the adapter of the interface {index}");
-            }
-            let query = cmd(
-                "powershell",
-                &["-NoProfile", "-Command", &windows_read(guid)],
-            );
-            let servers: Vec<String> = run(ctx, &query)?
-                .split([',', ' '])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let undo = windows_undo(guid, &servers);
-            Ok(Network {
-                query,
-                undo: cmd("powershell", &["-NoProfile", "-Command", &undo]),
-                id: index.to_owned(),
-                label: format!("The interface {index}"),
-                servers,
-                dhcp: true,
-            })
-        }
+        Os::MacOs => macos_network(ctx),
+        Os::Linux => linux_network(ctx),
+        Os::Windows => windows_network(ctx),
     }
+}
+
+fn macos_network(ctx: &Ctx<'_>) -> Result<Network> {
+    let route = ctx.query("route", &["-n", "get", "default"])?;
+    let Some(dev) = route.stdout.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("interface:")
+            .map(|v| v.trim().to_owned())
+    }) else {
+        bail!("this Mac has no default route, so odd cannot find the network in use");
+    };
+    let order = ctx.query("networksetup", &["-listnetworkserviceorder"])?;
+    let Some(service) = service_of(&order.stdout, &dev) else {
+        bail!("odd cannot find the network service of {dev}");
+    };
+    let now = ctx.query("networksetup", &["-getdnsservers", &service])?;
+    if !now.success() {
+        bail!(
+            "odd could not read the servers of {service}: {}",
+            now.reason()
+        );
+    }
+    let servers: Vec<String> = now
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_owned)
+        .collect();
+    Ok(Network {
+        query: cmd("networksetup", &["-getdnsservers", &service]),
+        undo: set_line(ctx.host.os, &service, &servers),
+        id: service.clone(),
+        label: service,
+        servers,
+        dhcp: true,
+    })
+}
+
+fn linux_network(ctx: &Ctx<'_>) -> Result<Network> {
+    if !ctx.runner.on_path("nmcli") {
+        bail!(
+            "odd dns needs NetworkManager on Linux, and this host has no nmcli. It changed nothing"
+        );
+    }
+    let route = ctx.query("ip", &["route", "show", "default"])?;
+    let Some(dev) = route_device(&route.stdout) else {
+        bail!("this host has no default route, so odd cannot find the network in use");
+    };
+    let active = ctx.query(
+        "nmcli",
+        &["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"],
+    )?;
+    let conn = active.stdout.lines().find_map(|l| {
+        let (name, d) = l.rsplit_once(':')?;
+        (d == dev).then(|| name.replace("\\:", ":"))
+    });
+    let Some(conn) = conn else {
+        bail!("NetworkManager does not manage {dev}");
+    };
+    let query = cmd(
+        "nmcli",
+        &[
+            "-g",
+            "ipv4.method,ipv4.dns,ipv4.ignore-auto-dns",
+            "connection",
+            "show",
+            &conn,
+        ],
+    );
+    let now = run(ctx, &query)?;
+    let mut lines = now.lines().map(str::trim);
+    let mut next = || lines.next().unwrap_or_default();
+    let (method, dns, ignore) = (next(), next(), next());
+    // Only DHCP gives servers that `ignore-auto-dns` can ignore. A
+    // connection with a static address uses `ipv4.dns` alone.
+    let dhcp = method == "auto";
+    let servers = if dhcp && ignore != "yes" {
+        Vec::new()
+    } else {
+        dns.split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let ignore = if ignore == "yes" { "yes" } else { "no" };
+    Ok(Network {
+        undo: nmcli_modify(&conn, dns, ignore),
+        query,
+        id: conn.clone(),
+        label: conn,
+        servers,
+        dhcp,
+    })
+}
+
+fn windows_network(ctx: &Ctx<'_>) -> Result<Network> {
+    let out = ctx.query("powershell", &["-NoProfile", "-Command", WINDOWS_ROUTE])?;
+    let line = out.stdout.lines().next().unwrap_or("").trim().to_owned();
+    let Some((index, guid)) = line.split_once('|') else {
+        bail!("odd cannot find the network in use: {}", out.reason());
+    };
+    // With no default route, the answer is only the separator.
+    if index.parse::<u32>().is_err() {
+        bail!("this computer has no default route, so odd cannot find the network in use");
+    }
+    let is_guid = |c: char| c.is_ascii_hexdigit() || "{-}".contains(c);
+    if guid.is_empty() || !guid.chars().all(is_guid) {
+        bail!("odd cannot find the adapter of the interface {index}");
+    }
+    let query = cmd(
+        "powershell",
+        &["-NoProfile", "-Command", &windows_read(guid)],
+    );
+    let servers: Vec<String> = run(ctx, &query)?
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let undo = windows_undo(guid, &servers);
+    Ok(Network {
+        query,
+        undo: cmd("powershell", &["-NoProfile", "-Command", &undo]),
+        id: index.to_owned(),
+        label: format!("The interface {index}"),
+        servers,
+        dhcp: true,
+    })
 }
 
 /// The interface in the answer of `ip route show default`.
