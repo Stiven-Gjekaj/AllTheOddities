@@ -145,6 +145,8 @@ fn has_block(steps: &[Undo], file: &Path, block: &str) -> bool {
         .any(|s| matches!(s, Undo::RemoveBlock { path, name, .. } if path == file && name == block))
 }
 
+/// Writes the record beside the old one, and then gives it the name. So a run
+/// that stops halfway leaves the old record, and never a cut one.
 fn save(path: &Path, file: &File) -> Result<()> {
     if file.steps.is_empty() {
         return match std::fs::remove_file(path) {
@@ -155,8 +157,13 @@ fn save(path: &Path, file: &File) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(file)?)
-        .with_context(|| format!("could not write {}", path.display()))
+    let new = path.with_extension("json.new");
+    let done = std::fs::write(&new, serde_json::to_string_pretty(file)?)
+        .and_then(|()| std::fs::rename(&new, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    done.with_context(|| format!("could not write {}", path.display()))
 }
 
 /// Records a step before the change that it reverts. A step that is there
@@ -810,5 +817,24 @@ mod tests {
         undo(&mut t.ctx(), "x", &mut no_call()).unwrap();
         let left = std::fs::read_to_string(&path).unwrap();
         assert!(left.starts_with('a') && !left.contains("odd"), "{left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_record_is_never_half_written() {
+        // The new record goes into a second file, which then takes the name.
+        // So a reader with the old file open still has all of the old text.
+        use std::io::Read;
+        let mut t = TestCtx::new(Os::Linux);
+        record(&mut t.ctx(), "x", run("a", "1")).unwrap();
+        let path = t.state_dir().join("x.json");
+        let old = std::fs::read_to_string(&path).unwrap();
+        let mut open = std::fs::File::open(&path).unwrap();
+        record(&mut t.ctx(), "x", run("a", "2")).unwrap();
+        let mut text = String::new();
+        open.read_to_string(&mut text).unwrap();
+        assert_eq!(text, old);
+        let names = std::fs::read_dir(t.state_dir()).unwrap().count();
+        assert_eq!(names, 1, "no second file stays");
     }
 }
