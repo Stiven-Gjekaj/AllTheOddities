@@ -45,12 +45,7 @@ pub fn run() -> i32 {
         env.insert("SHELL".into(), shell);
     }
     let state_dir = match host.os {
-        host::Os::Windows => env
-            .get("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData").join("Local"))
-            .join("odd")
-            .join("state"),
+        host::Os::Windows => host::local_app_data(&env, &home).join("odd").join("state"),
         _ => home.join(".local").join("state").join("odd"),
     };
     let ask: Box<dyn ask::Ask> = if flag("--yes") {

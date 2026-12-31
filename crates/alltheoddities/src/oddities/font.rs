@@ -7,7 +7,7 @@ use clap::{Arg, ArgMatches, Command};
 
 use crate::ctx::Ctx;
 use crate::exit::Exit;
-use crate::host::Os;
+use crate::host::{Os, local_app_data};
 use crate::oddity::Oddity;
 use crate::state::{self, Undo};
 
@@ -88,11 +88,7 @@ fn fonts_dir(ctx: &Ctx<'_>) -> PathBuf {
     match ctx.host.os {
         Os::MacOs => ctx.home.join("Library").join("Fonts"),
         Os::Linux => ctx.home.join(".local").join("share").join("fonts"),
-        Os::Windows => ctx
-            .env
-            .get("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ctx.home.join("AppData").join("Local"))
+        Os::Windows => local_app_data(&ctx.env, &ctx.home)
             .join("Microsoft")
             .join("Windows")
             .join("Fonts"),

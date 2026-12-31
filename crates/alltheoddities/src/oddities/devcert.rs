@@ -8,7 +8,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
 use crate::exit::Exit;
-use crate::host::Os;
+use crate::host::{Os, local_app_data};
 use crate::oddity::Oddity;
 use crate::state::{self, Undo};
 
@@ -229,11 +229,7 @@ fn make_files(ctx: &mut Ctx<'_>, openssl: &str, dir: &Path, names: &[String]) ->
 /// The folder of the files of odd devcert.
 pub fn dir(ctx: &Ctx<'_>) -> PathBuf {
     match ctx.host.os {
-        Os::Windows => ctx
-            .env
-            .get("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ctx.home.join("AppData").join("Local"))
+        Os::Windows => local_app_data(&ctx.env, &ctx.home)
             .join("odd")
             .join("devcert"),
         _ => ctx

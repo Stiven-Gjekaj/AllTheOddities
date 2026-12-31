@@ -1,8 +1,9 @@
 //! Which host runs `odd`, and with which rights.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The operating system of the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -56,6 +57,13 @@ pub fn os_release_id(text: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix("ID="))
         .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_owned())
         .filter(|v| !v.is_empty())
+}
+
+/// The folder of Windows for the files of programs that stay on this computer.
+pub fn local_app_data(env: &HashMap<String, String>, home: &Path) -> PathBuf {
+    env.get("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
 }
 
 /// True when this process has the rights of an administrator.

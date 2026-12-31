@@ -8,7 +8,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
 use crate::exit::Exit;
-use crate::host::Os;
+use crate::host::{Os, local_app_data};
 use crate::oddity::Oddity;
 
 /// `odd cache-purge`.
@@ -173,11 +173,7 @@ fn known(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
     let cargo = moved("CARGO_HOME", h(".cargo")).join("registry/cache");
     let gradle = moved("GRADLE_USER_HOME", h(".gradle")).join("caches");
     let cache = moved("XDG_CACHE_HOME", h(".cache"));
-    let local = ctx
-        .env
-        .get("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.home.join("AppData").join("Local"));
+    let local = local_app_data(&ctx.env, &ctx.home);
     let l = |rel: &str| local.join(rel);
     match ctx.host.os {
         Os::MacOs => vec![
