@@ -86,3 +86,10 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```bash
 gh attestation verify odd-x86_64-unknown-linux-musl --repo ZeroWarnings/AllTheOddities
 ```
+
+The releases up to v2026.12.2 are from before the move of the repository to
+ZeroWarnings, and their attestation names the old owner:
+
+```bash
+gh attestation verify odd-x86_64-unknown-linux-musl --owner Stiven-Gjekaj --signer-repo Stiven-Gjekaj/AllTheOddities
+```
