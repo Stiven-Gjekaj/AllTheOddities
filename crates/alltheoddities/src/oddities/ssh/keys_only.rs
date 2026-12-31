@@ -45,7 +45,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         Ok(_) => {}
     }
     let config = super::server::config_path(ctx);
-    let Ok(text) = std::fs::read_to_string(&config) else {
+    let Some(text) = state::read_text(&config)? else {
         bail!(
             "{} is not there, so odd cannot turn off passwords",
             config.display()
@@ -65,7 +65,7 @@ pub fn apply(ctx: &mut Ctx<'_>, keys: Result<usize, String>) -> Result<()> {
         .is_some_and(|l| l.starts_with("include"));
     let drop_in = ctx.sys_path("/etc/ssh/sshd_config.d/00-odd.conf");
     let (path, before, new) = if includes_dir && ctx.host.os != Os::Windows {
-        let before = std::fs::read_to_string(&drop_in).ok();
+        let before = state::read_text(&drop_in)?;
         let body = format!("# odd ssh: keys only. odd ssh --undo removes this file.\n{BODY}\n");
         (drop_in, before, body)
     } else {

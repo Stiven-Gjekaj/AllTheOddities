@@ -378,6 +378,19 @@ mod tests {
     }
 
     #[test]
+    fn a_config_that_is_not_utf8_stays() {
+        let old = b"# Andr\xe9\nPasswordAuthentication yes\n";
+        for path in ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-odd.conf"] {
+            let mut t = ssh_host();
+            put(&t.sys(path), old);
+            let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+            assert_eq!(exit, Exit::Failed, "{path}");
+            assert_eq!(std::fs::read(t.sys(path)).unwrap(), old);
+            assert!(t.output().contains("not UTF-8"), "{}", t.output());
+        }
+    }
+
+    #[test]
     fn a_file_with_no_key_keeps_passwords_on() {
         for text in [
             "  # old key, removed\n",
