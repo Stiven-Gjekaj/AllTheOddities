@@ -106,9 +106,15 @@ fn default_files(home: &Path) -> Vec<String> {
     out
 }
 
-/// A file as a path relative to the home directory, with forward slashes.
+/// A file as a path relative to the home directory, with forward slashes. A
+/// file that is a link keeps its own name and place.
 fn relative(home: &Path, file: &str) -> Result<String> {
-    let full = std::fs::canonicalize(file).with_context(|| format!("{file} does not exist"))?;
+    let real = std::fs::canonicalize(file).with_context(|| format!("{file} does not exist"))?;
+    let full = std::path::absolute(file)?;
+    let full = match (full.parent(), full.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir)?.join(name),
+        _ => real,
+    };
     let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
     let rel = full.strip_prefix(&home).map_err(|_| {
         anyhow::anyhow!("{file} is not in your home directory, so odd carry does not send it")
@@ -134,7 +140,8 @@ fn send(ctx: &mut Ctx<'_>, computer: &str, files: &[String]) -> Result<()> {
     let tar = out_dir.join(TAR);
     let tar_s = tar.to_string_lossy().into_owned();
     let home = ctx.home.to_string_lossy().into_owned();
-    let mut args = vec!["-cf", &tar_s, "-C", &home];
+    // With h, a link goes as the text of its target.
+    let mut args = vec!["-chf", &tar_s, "-C", &home];
     args.extend(rels.iter().map(String::as_str));
     let out = ctx.change("tar", &args)?;
     if !out.success() {
@@ -693,5 +700,31 @@ mod tests {
         let dir = t.state_dir().join("carry");
         assert_eq!(text(dir.join("odd-carry.tar.bad")), ".zshrc=cut");
         assert_eq!(text(dir.join("odd-carry.tar.bad-1")), ".profile=cut");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_goes_with_its_text_and_its_own_name() {
+        let mut t = host();
+        put(&t.home().join("dotfiles/profile"), b"x");
+        let link = t.home().join(".profile");
+        std::os::unix::fs::symlink("dotfiles/profile", &link).unwrap();
+        odd(&mut t, &["send", "laptop", &link.to_string_lossy()]);
+        let call = tar_call(&t);
+        assert_eq!(call[1], "-chf");
+        assert_eq!(call.last().unwrap(), ".profile");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_came_with_no_text_is_not_copied() {
+        let mut t = host();
+        received(&t);
+        odd(&mut t, &["receive"]);
+        let link = t.state_dir().join("carry/files/.profile");
+        std::os::unix::fs::symlink(t.home().join("notes.txt"), link).unwrap();
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
+        assert!(!t.home().join(".profile").exists());
+        assert!(t.output().contains("it is a link"), "{}", t.output());
     }
 }
