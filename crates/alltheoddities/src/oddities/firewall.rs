@@ -89,11 +89,7 @@ impl Oddity for Firewall {
         Ok(Exit::Done)
     }
     fn undo_call(&self, action: &str, arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
-        let Some((spec, place)) = arg
-            .split_once(" in ")
-            .and_then(|(spec, word)| Some((spec, Place::from_word(word)?)))
-            .filter(|_| action == "close")
-        else {
+        let Some((spec, place)) = port_in_place(arg).filter(|_| action == "close") else {
             bail!("odd firewall has no undo step {action} {arg}");
         };
         // The person can delete the rule before.
@@ -202,7 +198,7 @@ fn close_port(ctx: &mut Ctx<'_>, mut places: Vec<Place>, spec: &str) -> Result<b
     }
     // Each place that odd opened with this firewall has no rule now.
     state::forget(ctx, NAME, &|s| {
-        port_of(s).as_deref() == Some(spec) && program_of(s).as_deref() == program
+        port_of(s).as_deref() == Some(spec) && program_of(s) == program
     })?;
     // Version 2026.12.1 recorded one reload of firewalld for all its ports.
     if !state::steps(ctx, NAME)?
@@ -226,15 +222,17 @@ fn denies(rule: &[String]) -> bool {
     )
 }
 
+/// The port and the place in a step of the record, such as `22/tcp in ufw`.
+fn port_in_place(arg: &str) -> Option<(&str, Place)> {
+    let (spec, word) = arg.split_once(" in ")?;
+    Some((spec, Place::from_word(word)?))
+}
+
 /// The places that a step of [`port_of`] closes. Version 2026.12.1 named no
 /// zone, so firewalld took the default one, for now and for each later start.
 fn places_of(ctx: &Ctx<'_>, step: &Undo) -> Result<Vec<Place>> {
     Ok(match step {
-        Undo::Call { arg, .. } => arg
-            .split_once(" in ")
-            .and_then(|(_, word)| Place::from_word(word))
-            .into_iter()
-            .collect(),
+        Undo::Call { arg, .. } => port_in_place(arg).into_iter().map(|(_, p)| p).collect(),
         Undo::Run { program, .. } if program == "netsh" => vec![Place::Windows],
         Undo::Run { program, .. } if program == "ufw" => vec![Place::Ufw],
         Undo::Run { .. } => firewalld(default_zone(ctx)?),
@@ -243,13 +241,10 @@ fn places_of(ctx: &Ctx<'_>, step: &Undo) -> Result<Vec<Place>> {
 }
 
 /// The program that runs for a step.
-fn program_of(step: &Undo) -> Option<String> {
+fn program_of(step: &Undo) -> Option<&str> {
     match step {
-        Undo::Call { arg, .. } => {
-            let (_, word) = arg.split_once(" in ")?;
-            Some(Place::from_word(word)?.program().to_owned())
-        }
-        Undo::Run { program, .. } => Some(program.clone()),
+        Undo::Call { arg, .. } => port_in_place(arg).map(|(_, place)| place.program()),
+        Undo::Run { program, .. } => Some(program),
         _ => None,
     }
 }
@@ -349,7 +344,7 @@ impl Place {
                 "firewall",
                 "add",
                 "rule",
-                &format!("name=odd-{port}-{proto}"),
+                &rule_name(spec),
                 "dir=in",
                 "action=allow",
                 &format!("protocol={}", proto.to_uppercase()),
@@ -373,10 +368,13 @@ impl Place {
     /// The arguments that close a port that odd opened.
     fn close(&self, spec: &str) -> Vec<String> {
         match self {
-            Place::Windows => {
-                let name = format!("name=odd-{}", spec.replace('/', "-"));
-                words(&["advfirewall", "firewall", "delete", "rule", &name])
-            }
+            Place::Windows => words(&[
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &rule_name(spec),
+            ]),
             Place::Ufw => words(&["delete", "allow", spec]),
             _ => self.in_zone(&format!("--remove-port={spec}")),
         }
@@ -386,8 +384,7 @@ impl Place {
     fn rules(&self, ctx: &Ctx<'_>, spec: &str) -> Result<Vec<Vec<String>>> {
         let there = match self {
             Place::Windows => {
-                let name = format!("name=odd-{}", spec.replace('/', "-"));
-                let show = ["advfirewall", "firewall", "show", "rule", &name];
+                let show = ["advfirewall", "firewall", "show", "rule", &rule_name(spec)];
                 ctx.query("netsh", &show)?.success()
             }
             Place::Ufw => {
@@ -423,6 +420,11 @@ impl Place {
             Vec::new()
         })
     }
+}
+
+/// The argument of `netsh` that names the rule of odd for a port.
+fn rule_name(spec: &str) -> String {
+    format!("name=odd-{}", spec.replace('/', "-"))
 }
 
 fn words(list: &[&str]) -> Vec<String> {
