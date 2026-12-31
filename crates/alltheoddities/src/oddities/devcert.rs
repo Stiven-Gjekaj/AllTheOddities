@@ -49,7 +49,8 @@ impl Oddity for Devcert {
             .unwrap_or_default();
         let openssl = openssl(ctx)?;
         let dir = dir(ctx);
-        ctx.make_dir(&dir)?;
+        let was_open = dir.join("ca.key").exists() && is_open(&dir);
+        ctx.make_private_dir(&dir)?;
         let made = make_files(ctx, &openssl, &dir, &names);
         // Under sudo, openssl wrote the files as root, and a key that only
         // root can read is of no use to the server of the person.
@@ -57,6 +58,12 @@ impl Oddity for Devcert {
             ctx.give_to_person(&dir);
         }
         made?;
+        if was_open {
+            ctx.done(&format!(
+                "Warning: before this run, other users of this computer could open {}. For a new key, run odd devcert --undo, delete that folder, and run odd devcert again.",
+                dir.display()
+            ));
+        }
         let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
         trust(ctx, &p("ca.pem"))?;
         ctx.say("Use these files in your server:");
@@ -67,11 +74,28 @@ impl Oddity for Devcert {
     }
 }
 
+/// True when another user can enter the folder.
+#[cfg(unix)]
+fn is_open(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
+/// On Windows, the folder has the rights of the profile of the person.
+#[cfg(not(unix))]
+fn is_open(_dir: &Path) -> bool {
+    false
+}
+
 /// Makes the authority when it is not there, and a new certificate.
 fn make_files(ctx: &mut Ctx<'_>, openssl: &str, dir: &Path, names: &[String]) -> Result<()> {
     let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
     let (ca_key, ca_pem) = (p("ca.key"), p("ca.pem"));
-    if !(dir.join("ca.pem").exists() && dir.join("ca.key").exists()) {
+    let full = |f: &str| std::fs::metadata(dir.join(f)).is_ok_and(|m| m.len() > 0);
+    if !(full("ca.pem") && full("ca.key")) {
+        // Some versions of openssl let each user read a new key. They keep
+        // the mode of a file that exists.
+        ctx.write_private(&dir.join("ca.key"), "")?;
         let subj = format!("/CN={CA_NAME}");
         run_ok(
             ctx,
@@ -125,6 +149,7 @@ fn make_files(ctx: &mut Ctx<'_>, openssl: &str, dir: &Path, names: &[String]) ->
         p("localhost.pem"),
         p("ext.cnf"),
     );
+    ctx.write_private(&dir.join("localhost.key"), "")?;
     run_ok(
         ctx,
         openssl,
@@ -462,6 +487,45 @@ mod tests {
         let dir = super::dir(&t.ctx()).to_string_lossy().into_owned();
         let last = t.runner.calls().pop().unwrap();
         assert_eq!(last, ["chown", "-R", "you", dir.as_str()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_person_can_read_the_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mut t = host(Os::MacOs);
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        let dir = super::dir(&t.ctx());
+        assert_eq!(mode(&dir), 0o700);
+        // The fake openssl writes nothing, so these are the files of odd.
+        assert_eq!(mode(&dir.join("ca.key")), 0o600);
+        assert_eq!(mode(&dir.join("localhost.key")), 0o600);
+        assert!(!t.output().contains("Warning"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_folder_gets_the_new_mode_and_a_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = host(Os::MacOs);
+        with_ca(&mut t);
+        let dir = super::dir(&t.ctx());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(t.output().contains("For a new key"), "{}", t.output());
+        assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), b"key");
+    }
+
+    #[test]
+    fn an_empty_key_from_a_failed_run_gives_a_new_authority() {
+        let mut t = host(Os::MacOs);
+        with_ca(&mut t);
+        std::fs::write(super::dir(&t.ctx()).join("ca.key"), "").unwrap();
+        odd(&mut t, &[]);
+        assert!(reqs(&t).iter().any(|c| c.contains(&"-x509".to_owned())));
     }
 
     #[test]
