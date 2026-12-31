@@ -259,6 +259,10 @@ fn network(ctx: &Ctx<'_>) -> Result<Network> {
             let Some((index, ns)) = line.split_once('|') else {
                 bail!("odd cannot find the network in use: {}", out.reason());
             };
+            // With no default route, the answer is only the separator.
+            if index.parse::<u32>().is_err() {
+                bail!("this computer has no default route, so odd cannot find the network in use");
+            }
             let servers: Vec<String> = ns
                 .split([',', ' '])
                 .filter(|s| !s.is_empty())
@@ -783,6 +787,15 @@ mod tests {
             last[3],
             "Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses"
         );
+    }
+
+    #[test]
+    fn windows_with_no_network_records_nothing() {
+        let mut t = TestCtx::new(Os::Windows);
+        t.runner.answer("powershell", &[], Output::ok("|\r\n"));
+        assert_eq!(odd(&mut t, &["set", "quad9"]), Exit::Failed);
+        assert_eq!(t.runner.calls().len(), 1);
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
     }
 
     #[test]
