@@ -5,7 +5,7 @@
 //! fake host.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -39,6 +39,39 @@ pub(crate) fn under(root: &Path, path: &str) -> PathBuf {
     let mut full = root.to_path_buf();
     full.extend(parts.filter(|p| !p.is_empty()));
     full
+}
+
+/// Puts `new` in a file. It writes into the file that is there, and does not
+/// put a new file in its place: so a link, the owner, the mode and the label
+/// of SELinux stay. It writes only from the first byte that changes, and puts
+/// the old bytes back when the write fails, for example on a full disk.
+fn put(path: &Path, new: &[u8]) -> std::io::Result<()> {
+    let old = match std::fs::read(path) {
+        Ok(old) => old,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let done = std::fs::write(path, new);
+            if done.is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            return done;
+        }
+        Err(e) => return Err(e),
+    };
+    let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let done = overwrite(&mut file, same, new);
+    if done.is_err() {
+        let _ = overwrite(&mut file, same, &old);
+        let _ = file.set_len(old.len() as u64);
+    }
+    done
+}
+
+/// Writes `bytes` over the file, from the byte `start` to its end.
+fn overwrite(file: &mut std::fs::File, start: usize, bytes: &[u8]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(start as u64))?;
+    file.write_all(&bytes[start..])?;
+    file.set_len(bytes.len() as u64)
 }
 
 impl Ctx<'_> {
@@ -94,8 +127,8 @@ impl Ctx<'_> {
         std::fs::create_dir_all(path).with_context(|| format!("could not make {}", path.display()))
     }
 
-    /// Writes a whole file, and makes its directories. In dry-run it prints
-    /// the path.
+    /// Writes a whole file, and makes its directories. When the write fails,
+    /// the file keeps its old text. In dry-run it prints the path.
     pub fn write_file(&mut self, path: &Path, text: &str) -> Result<()> {
         if self.dry_run {
             self.say(&format!("would write: {}", path.display()));
@@ -105,7 +138,7 @@ impl Ctx<'_> {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("could not make {}", dir.display()))?;
         }
-        std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+        put(path, text.as_bytes()).with_context(|| format!("could not write {}", path.display()))
     }
 
     /// Writes a new file. A file or a link that exists stays, and gives an
@@ -294,5 +327,75 @@ mod tests {
                 p.display()
             );
         }
+    }
+
+    /// Runs a test of this file again, in a process that cannot write a file
+    /// larger than one block. So a write fails as it does on a full disk.
+    /// True in that process.
+    #[cfg(unix)]
+    fn on_a_full_disk(test: &str) -> bool {
+        const MARK: &str = "ODD_TEST_FULL_DISK";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 1; exec \"$0\" --exact \"$1\"",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!("ctx::tests::{test}"))
+            .env(MARK, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_fails_keeps_the_old_text() {
+        if !on_a_full_disk("a_write_that_fails_keeps_the_old_text") {
+            return;
+        }
+        let mut t = TestCtx::new(Os::Linux);
+        std::fs::create_dir_all(t.home()).unwrap();
+        let (path, new) = (t.home().join("f"), t.home().join("new"));
+        let old = "old line\n".repeat(20);
+        std::fs::write(&path, &old).unwrap();
+        for text in [old.clone() + &"x".repeat(9000), "y".repeat(9000)] {
+            assert!(t.ctx().write_file(&path, &text).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+            assert!(t.ctx().write_file(&new, &text).is_err());
+            assert!(!new.exists());
+        }
+    }
+
+    #[test]
+    fn write_file_replaces_a_longer_and_a_shorter_text() {
+        let mut t = TestCtx::new(Os::Linux);
+        let path = t.home().join("f");
+        for text in ["abc\ndef\n", "abc\n", "abc\nxy", "z", ""] {
+            t.ctx().write_file(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_keeps_a_link_and_the_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut t = TestCtx::new(Os::Linux);
+        let real = t.dir.path().join("dotfiles");
+        std::fs::write(&real, "a").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::create_dir_all(t.home()).unwrap();
+        let link = t.home().join("f");
+        symlink(&real, &link).unwrap();
+        t.ctx().write_file(&link, "b").unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "b");
+        assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
     }
 }
