@@ -163,6 +163,9 @@ impl Oddity for Tweaks {
                     ),
             )
     }
+    fn no_undo_under_sudo(&self, os: Os) -> bool {
+        os == Os::MacOs
+    }
     fn undo_call(&self, _action: &str, _arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
         restart_finder(ctx)
     }
@@ -744,5 +747,19 @@ mod tests {
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!path.exists());
         assert_eq!(t.runner.calls(), [["sysctl", "--system"]]);
+    }
+
+    #[test]
+    fn macos_undo_under_sudo_keeps_the_record() {
+        let mut t = macos();
+        odd(&mut t, &["apply"]);
+        let record = t.state_dir().join("tweaks.json");
+        let before = std::fs::read(&record).unwrap();
+        let calls = t.runner.calls().len();
+        t.env.insert("SUDO_USER".into(), "you".into());
+        t.runner.answer("chown", &[], Output::ok(""));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Usage);
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        assert_eq!(t.runner.calls().len(), calls);
     }
 }
