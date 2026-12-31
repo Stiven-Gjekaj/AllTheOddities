@@ -14,6 +14,10 @@ use super::NAME;
 pub const CAPABILITY_STATE: &str = "(Get-WindowsCapability -Online -Name 'OpenSSH.Server*').State";
 const CAPABILITY_ADD: &str = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0";
 const FIREWALL_RULE: &str = "OpenSSH-Server-In-TCP";
+/// The PowerShell line that counts the rules that let SSH in. `netsh` compares
+/// the display name only, so it does not find the rule that OpenSSH adds.
+const FIREWALL_RULES: &str = "@(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow \
+| Where-Object { $_.Name -like 'OpenSSH-Server-In-TCP*' -or $_.DisplayName -like 'OpenSSH*Server*' }).Count";
 
 /// The config file of the SSH server.
 pub fn config_path(ctx: &Ctx<'_>) -> PathBuf {
@@ -248,7 +252,10 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
     let rule = format!("name={FIREWALL_RULE}");
     let has_rule = ctx
         .query("netsh", &["advfirewall", "firewall", "show", "rule", &rule])
-        .is_ok_and(|o| o.success());
+        .is_ok_and(|o| o.success())
+        || ctx
+            .query("powershell", &["-NoProfile", "-Command", FIREWALL_RULES])
+            .is_ok_and(|o| o.stdout.trim().parse().is_ok_and(|n: u32| n > 0));
     if !has_rule {
         undo_run(
             ctx,
@@ -535,6 +542,21 @@ mod tests {
         );
         enable(&mut t.ctx()).unwrap();
         assert!(!ran(&t, &["netsh", "advfirewall", "firewall", "add"]));
+    }
+
+    #[test]
+    fn windows_keeps_the_firewall_rule_of_openssh() {
+        for (count, adds) in [("1\r\n", false), ("0\r\n", true), ("", true)] {
+            let mut t = windows();
+            t.runner.answer(
+                "powershell",
+                &["-NoProfile", "-Command", FIREWALL_RULES],
+                Output::ok(count),
+            );
+            enable(&mut t.ctx()).unwrap();
+            let added = ran(&t, &["netsh", "advfirewall", "firewall", "add"]);
+            assert_eq!(added, adds, "{count:?}");
+        }
     }
 
     #[test]
