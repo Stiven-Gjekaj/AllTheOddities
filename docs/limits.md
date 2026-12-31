@@ -12,7 +12,12 @@ What each oddity cannot do on each host, and what the tests do not cover.
   first run on a real computer of each host is the real test, and the label
   stays experimental until that run.
 - `odd` reads the network with the `curl` of the host, or `wget`. A Linux
-  host with neither cannot read the network.
+  host with neither cannot read the network. The small `wget` of BusyBox, as
+  on Alpine, is not enough, because some builds of it do not check the
+  certificate. Install `curl` there.
+- Two runs of `odd` at the same time do not mix their changes: the second one
+  waits for the first. On a home directory that has no locks, such as some
+  network drives, it does not wait.
 
 ## odd path
 

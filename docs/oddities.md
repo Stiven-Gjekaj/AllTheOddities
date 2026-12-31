@@ -11,7 +11,16 @@ Each change goes into a record before `odd` makes it:
 `~/.local/state/odd/<oddity>.json` on macOS and Linux, and
 `%LOCALAPPDATA%\odd\state\<oddity>.json` on Windows. `--undo` reads the record
 and reverts the changes, newest first. It keeps a file that changed again
-after `odd` wrote it, and names that file. The record holds no secret.
+after `odd` wrote it, and names that file. It also keeps a computer name and a
+Git setting that you set after `odd`.
+
+The record can hold the old text of a file that `odd` changed, and the old
+value of a setting. On macOS and Linux, only you can read the record. On
+Windows, it is in your private folder.
+
+When a run changed the system, its undo needs an administrator too. `odd`
+checks it before the first step, changes nothing, and exits 3. The record of
+version 2026.12.1 still works.
 
 ## odd path
 

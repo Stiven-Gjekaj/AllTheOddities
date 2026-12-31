@@ -63,6 +63,9 @@ A test gives it the fakes of
 | Find a file of the person | `ctx.home` | `t.home()`, a temporary folder |
 | Find a file of the system | `ctx.sys_path` | `t.sys`, a temporary folder |
 | Write or delete a file | `ctx.write_file`, `ctx.create_file`, `ctx.remove_file` | The real file in the temporary folder |
+| Write a file, or make a folder, for the person only | `ctx.write_private`, `ctx.make_private_dir` | The mode of the real file |
+| Read a file before a change | `state::read_text` | The real file in the temporary folder |
+| Say that a change is made | `ctx.done`, which prints nothing in a dry run | `t.output()` |
 | Ask a question | `ctx.ask` | `t.ask.push` |
 | Read the network | `ctx.http` | `t.http.page` |
 
@@ -287,8 +290,12 @@ pub mod hushlogin;
   is a short example.
 - **An administrator:** write `needs_admin`. `odd` checks it before `run`, and
   exits 3 with no change.
-- **A command of the host to undo:** record `Undo::Run`. For other steps,
-  record `Undo::Call` and write `undo_call`.
+- **An administrator for some answers only:** set `ctx.system_change` in `run`
+  before the first change. Undo then asks for an administrator too.
+- **A command of the host to undo:** call `state::change_value` when a command
+  reads the value, or `winreg::set` for the registry. Undo then keeps a value
+  that the person set later. Else, record `Undo::Run`. For other steps, record
+  `Undo::Call` and write `undo_call`.
 - **An oddity that has nothing to undo:** give `false` from `can_undo`.
 
 ### The exit codes
