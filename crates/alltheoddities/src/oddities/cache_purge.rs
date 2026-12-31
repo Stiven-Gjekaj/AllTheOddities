@@ -50,15 +50,34 @@ impl Oddity for CachePurge {
         false
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
-        let caches = existing(ctx);
-        if caches.is_empty() {
-            ctx.say("odd found no cache of a developer tool.");
-            return Ok(Exit::Done);
-        }
+        let mut caches = known(ctx);
         let only: Vec<String> = m
             .get_many::<String>("only")
             .map(|v| v.cloned().collect())
             .unwrap_or_default();
+        for name in &only {
+            let Some((_, path)) = caches.iter().find(|(n, _)| n == name) else {
+                let names: Vec<&str> = caches.iter().map(|(n, _)| *n).collect();
+                ctx.say(&format!(
+                    "{name} is not a cache that odd knows on {}. The caches are: {}.",
+                    ctx.host.os,
+                    names.join(", ")
+                ));
+                return Ok(Exit::Usage);
+            };
+            if !path.is_dir() {
+                ctx.say(&format!("{name} has no cache in {}.", path.display()));
+            }
+        }
+        caches.retain(|(name, path)| {
+            path.is_dir() && (only.is_empty() || only.iter().any(|n| n == name))
+        });
+        if caches.is_empty() {
+            if only.is_empty() {
+                ctx.say("odd found no cache of a developer tool.");
+            }
+            return Ok(Exit::Done);
+        }
         let mut freed = 0;
         for (name, path) in &caches {
             let (bytes, files) = size(path);
@@ -71,13 +90,9 @@ impl Oddity for CachePurge {
                 ctx.say(&line);
                 continue;
             }
-            let take = if m.get_flag("all") {
-                true
-            } else if !only.is_empty() {
-                only.contains(&(*name).to_owned())
-            } else {
-                ctx.ask.yes_no(&format!("Delete {line}?"), false)
-            };
+            let take = m.get_flag("all")
+                || !only.is_empty()
+                || ctx.ask.yes_no(&format!("Delete {line}?"), false);
             if take {
                 ctx.remove_dir(path)?;
                 ctx.done(&format!("Deleted {name}: {}", human(bytes)));
@@ -96,8 +111,8 @@ impl Oddity for CachePurge {
     }
 }
 
-/// The caches of this host, by name, and the ones that exist.
-fn existing(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
+/// The caches of this host, by name. Not each one exists.
+fn known(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
     let h = |rel: &str| ctx.home.join(rel);
     let local = ctx
         .env
@@ -105,7 +120,7 @@ fn existing(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.home.join("AppData").join("Local"));
     let l = |rel: &str| local.join(rel);
-    let list: Vec<(&'static str, PathBuf)> = match ctx.host.os {
+    match ctx.host.os {
         Os::MacOs => vec![
             ("npm", h(".npm/_cacache")),
             ("pnpm", h("Library/pnpm/store")),
@@ -135,8 +150,7 @@ fn existing(ctx: &Ctx<'_>) -> Vec<(&'static str, PathBuf)> {
             ("go", l("go-build")),
             ("gradle", h(".gradle/caches")),
         ],
-    };
-    list.into_iter().filter(|(_, p)| p.is_dir()).collect()
+    }
 }
 
 /// The bytes and the number of files under a folder. A link counts as
@@ -308,5 +322,23 @@ mod tests {
             assert_eq!(odd(&mut t, args), Exit::Usage, "{args:?}");
         }
         assert!(a.exists());
+    }
+
+    #[test]
+    fn a_name_that_is_not_known_exits_2() {
+        let mut t = TestCtx::new(Os::Linux);
+        let a = fill(&t, ".npm/_cacache", 10);
+        let args = ["--only", "npm", "--only", "nmp"];
+        assert_eq!(odd(&mut t, &args), Exit::Usage);
+        assert!(a.exists());
+        assert!(t.output().contains("npm, pnpm"), "{}", t.output());
+    }
+
+    #[test]
+    fn a_known_name_with_no_cache_is_no_error() {
+        let mut t = TestCtx::new(Os::Linux);
+        assert_eq!(odd(&mut t, &["--only", "pip"]), Exit::Done);
+        assert!(t.output().contains("pip has no cache"), "{}", t.output());
+        assert!(!t.output().contains("Freed"), "{}", t.output());
     }
 }
