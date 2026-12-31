@@ -62,7 +62,8 @@ impl Oddity for Firewall {
         let spec = format!("{port}/{proto}");
         let places = places(ctx)?;
         if places.is_empty() {
-            ctx.say("No firewall runs, so the port is open already. odd changed nothing.");
+            ctx.say("odd found no ufw and no firewalld that runs. It changed nothing.");
+            ctx.say("Another firewall, such as nftables or iptables, can still close the port.");
             return Ok(Exit::Done);
         }
         if open {
@@ -742,7 +743,8 @@ mod tests {
     fn linux_with_no_firewall_changes_nothing() {
         let mut t = linux(false, false);
         assert_eq!(odd(&mut t, &["open", "8080"]), Exit::Done);
-        assert!(t.output().contains("No firewall runs"), "{}", t.output());
+        assert!(t.output().contains("nftables"), "{}", t.output());
+        assert!(!t.output().contains("open already"), "{}", t.output());
         assert!(t.runner.calls().is_empty());
     }
 
