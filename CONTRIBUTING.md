@@ -4,6 +4,9 @@
 
 # Contributing to AllTheOddities
 
+Read the [rules of the ZeroWarnings organization](https://github.com/ZeroWarnings/.github/blob/main/CONTRIBUTING.md) first.
+They apply to this repository too.
+
 Thanks for your interest in AllTheOddities.
 AllTheOddities is one command, `odd`, that holds the small fixes that helped
 once, on Windows, on macOS, and on Linux.
