@@ -209,20 +209,21 @@ fn set_aside(from: &Path, name: &str) -> Result<PathBuf> {
 /// Unpacks the archives into a new folder, which then takes the place of
 /// `files`. So `files` holds only what came last. Files of an earlier receive
 /// that the person did not apply go into a folder of their own.
-fn unpack(ctx: &mut Ctx<'_>, tars: &[PathBuf], files: &Path) -> Result<()> {
+fn unpack(ctx: &mut Ctx<'_>, mut tars: Vec<PathBuf>, files: &Path) -> Result<()> {
     let new = files.with_file_name("new");
-    // A run that stopped can leave it. Its archives are still there.
-    if new.exists() {
-        ctx.remove_dir(&new)?;
+    // A damaged archive can leave a cut file, so start again without it.
+    while let Some((bad, why)) = unpack_all(ctx, &tars, &new)? {
+        let tar = tars.remove(bad);
+        let name = tar.file_name().unwrap_or_default().to_string_lossy();
+        let to = set_aside(&tar, &format!("{name}.bad"))?;
+        ctx.say(&format!(
+            "tar could not unpack an archive: {why}. It is now {}.",
+            to.display()
+        ));
     }
-    ctx.make_dir(&new)?;
-    let new_s = new.to_string_lossy().into_owned();
-    for tar in tars {
-        let t = tar.to_string_lossy().into_owned();
-        let out = ctx.change("tar", &["-xf", &t, "-C", &new_s])?;
-        if !out.success() {
-            bail!("tar could not unpack {t}: {}", out.reason());
-        }
+    if tars.is_empty() {
+        ctx.remove_dir(&new)?;
+        bail!("no archive was good. Send the files again");
     }
     let mut earlier = Vec::new();
     walk(files, files, &mut earlier);
@@ -239,10 +240,28 @@ fn unpack(ctx: &mut Ctx<'_>, tars: &[PathBuf], files: &Path) -> Result<()> {
         ctx.remove_dir(files)?;
     }
     std::fs::rename(&new, files).with_context(|| format!("could not make {}", files.display()))?;
-    for tar in tars {
+    for tar in &tars {
         ctx.remove_file(tar)?;
     }
     Ok(())
+}
+
+/// Unpacks the archives into the empty folder `new`. Gives the first archive
+/// that `tar` refuses, and the reason.
+fn unpack_all(ctx: &mut Ctx<'_>, tars: &[PathBuf], new: &Path) -> Result<Option<(usize, String)>> {
+    // A run that stopped can leave it. Its archives are still there.
+    if new.exists() {
+        ctx.remove_dir(new)?;
+    }
+    ctx.make_dir(new)?;
+    let new_s = new.to_string_lossy().into_owned();
+    for (i, tar) in tars.iter().enumerate() {
+        let out = ctx.change("tar", &["-xf", &tar.to_string_lossy(), "-C", &new_s])?;
+        if !out.success() {
+            return Ok(Some((i, out.reason())));
+        }
+    }
+    Ok(None)
 }
 
 fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
@@ -272,8 +291,9 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     }
     let _lock = (!ctx.dry_run).then(|| state::lock(ctx));
     let tars = archives(&staging);
-    if !tars.is_empty() {
-        unpack(ctx, &tars, &files_dir)?;
+    let new = !tars.is_empty();
+    if new {
+        unpack(ctx, tars, &files_dir)?;
         if ctx.dry_run {
             return Ok(Exit::Done);
         }
@@ -296,7 +316,7 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     }
     let home = ctx.home.clone();
     // Files that came in an earlier run do not go over a newer file.
-    let came = tars.is_empty().then(|| modified(&files_dir)).flatten();
+    let came = if new { None } else { modified(&files_dir) };
     let mut kept = Vec::new();
     for r in &rels {
         if came.is_some() && modified(&home.join(r)) > came {
@@ -653,5 +673,25 @@ mod tests {
         // Nothing is left, so the next one waits for new files.
         odd(&mut t, &["receive", "--apply"]);
         assert_eq!(waits(&t), 2);
+    }
+
+    #[test]
+    fn a_damaged_archive_does_not_block_the_good_ones() {
+        let mut t = host();
+        let bad = t.state_dir().join("carry/odd-carry.tar");
+        let args = ["-xf", &bad.to_string_lossy()];
+        t.runner.answer("tar", &args, Output::fail(1, "truncated"));
+        came(&t, TAR, ".zshrc=cut");
+        assert_eq!(odd(&mut t, &["receive"]), Exit::Failed);
+        assert!(t.output().contains("truncated"), "{}", t.output());
+        came(&t, TAR, ".profile=cut");
+        came(&t, "odd-carry (1).tar", ".gitconfig=good");
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+        assert_eq!(text(t.home().join(".gitconfig")), "good\n");
+        assert!(!t.home().join(".profile").exists());
+        // The person can still look at each damaged archive.
+        let dir = t.state_dir().join("carry");
+        assert_eq!(text(dir.join("odd-carry.tar.bad")), ".zshrc=cut");
+        assert_eq!(text(dir.join("odd-carry.tar.bad-1")), ".profile=cut");
     }
 }
