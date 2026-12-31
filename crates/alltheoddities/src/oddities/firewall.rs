@@ -59,135 +59,276 @@ impl Oddity for Firewall {
         };
         let port = a.get_one::<u16>("port").copied().unwrap_or_default();
         let proto = if a.get_flag("udp") { "udp" } else { "tcp" };
-        let Some(kind) = kind(ctx)? else {
+        let spec = format!("{port}/{proto}");
+        let places = places(ctx)?;
+        if places.is_empty() {
             ctx.say("No firewall runs, so the port is open already. odd changed nothing.");
             return Ok(Exit::Done);
-        };
-        let (on, off) = commands(kind, port, proto);
-        let (todo, undo) = if open { (on, off) } else { (off, on) };
+        }
         if open {
-            for (program, args) in undo.into_iter().rev() {
-                state::record(ctx, NAME, Undo::Run { program, args })?;
+            if open_port(ctx, &places, &spec)? {
+                ctx.done(&format!("Port {spec} is open."));
+            } else {
+                ctx.say(&format!(
+                    "Port {spec} is open already. odd changed nothing."
+                ));
             }
-        }
-        for (program, args) in todo {
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = ctx.change(&program, &refs)?;
-            if !out.success() {
-                bail!("{program} failed: {}{}", out.reason(), out.stdout.trim());
+        } else {
+            for place in places {
+                run_ok(ctx, place.program(), &place.close(&spec))?;
             }
+            ctx.done(&format!("Port {spec} is closed."));
         }
-        let word = if open { "open" } else { "closed" };
-        ctx.say(&format!("Port {port}/{proto} is {word}."));
         Ok(Exit::Done)
     }
-}
-
-#[derive(Clone, Copy)]
-enum Kind {
-    Netsh,
-    Ufw,
-    Firewalld,
-}
-
-/// The firewall that runs. None on a Linux with no firewall.
-fn kind(ctx: &Ctx<'_>) -> Result<Option<Kind>> {
-    if ctx.host.os == Os::Windows {
-        return Ok(Some(Kind::Netsh));
+    fn undo_call(&self, action: &str, arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        let Some((spec, place)) = arg
+            .split_once(" in ")
+            .and_then(|(spec, word)| Some((spec, Place::from_word(word)?)))
+            .filter(|_| action == "close")
+        else {
+            bail!("odd firewall has no undo step {action} {arg}");
+        };
+        // The person can delete the rule before.
+        if place.rules(ctx, spec)?.is_empty() {
+            return Ok(());
+        }
+        run_ok(ctx, place.program(), &place.close(spec))
     }
-    if ctx.runner.on_path("ufw")
-        && ctx
-            .query("ufw", &["status"])?
-            .stdout
-            .contains("Status: active")
-    {
-        return Ok(Some(Kind::Ufw));
+}
+
+fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[String]) -> Result<()> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = ctx.change(program, &refs)?;
+    if !out.success() {
+        bail!("{program} failed: {}", out.reason());
+    }
+    Ok(())
+}
+
+/// Opens a port, and records how to close it. A rule that is there already
+/// belongs to the person, so it gets no step. Gives false when each place has
+/// such a rule.
+fn open_port(ctx: &mut Ctx<'_>, places: &[Place], spec: &str) -> Result<bool> {
+    let mut changed = false;
+    for place in places {
+        let rules = place.rules(ctx, spec)?;
+        if rules.iter().any(|r| !denies(r)) {
+            continue;
+        }
+        // ufw puts the new rule in the place of a rule that denies the port.
+        for args in rules {
+            let program = place.program().to_owned();
+            state::record(ctx, NAME, Undo::Run { program, args })?;
+        }
+        let close = Undo::Call {
+            action: "close".into(),
+            arg: format!("{spec} in {}", place.word()),
+        };
+        state::record(ctx, NAME, close)?;
+        run_ok(ctx, place.program(), &place.open(spec))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// True for a rule of ufw that stops connections.
+fn denies(rule: &[String]) -> bool {
+    matches!(
+        rule.first().map(String::as_str),
+        Some("deny") | Some("reject")
+    )
+}
+
+/// One set of rules of a firewall.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    Windows,
+    Ufw,
+    /// The rules of firewalld that stay after a restart. The rules of now and
+    /// the permanent rules are two sets. A reload would copy one to the other,
+    /// and drop each rule that is only for now.
+    Permanent,
+    /// The rules of firewalld that work now.
+    Runtime,
+}
+
+impl Place {
+    /// The name in the record.
+    fn word(self) -> &'static str {
+        match self {
+            Place::Windows => "the Windows firewall",
+            Place::Ufw => "ufw",
+            Place::Permanent => "firewalld (permanent)",
+            Place::Runtime => "firewalld",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Place> {
+        [Place::Windows, Place::Ufw, Place::Permanent, Place::Runtime]
+            .into_iter()
+            .find(|p| p.word() == word)
+    }
+
+    fn program(self) -> &'static str {
+        match self {
+            Place::Windows => "netsh",
+            Place::Ufw => "ufw",
+            Place::Permanent | Place::Runtime => "firewall-cmd",
+        }
+    }
+
+    /// The arguments that open a port, such as `22/tcp`.
+    fn open(self, spec: &str) -> Vec<String> {
+        let (port, proto) = spec.split_once('/').unwrap_or((spec, "tcp"));
+        match self {
+            Place::Windows => words(&[
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name=odd-{port}-{proto}"),
+                "dir=in",
+                "action=allow",
+                &format!("protocol={}", proto.to_uppercase()),
+                &format!("localport={port}"),
+            ]),
+            Place::Ufw => words(&["allow", spec]),
+            Place::Permanent => words(&["--permanent", &format!("--add-port={spec}")]),
+            Place::Runtime => words(&[&format!("--add-port={spec}")]),
+        }
+    }
+
+    /// The arguments that close a port.
+    fn close(self, spec: &str) -> Vec<String> {
+        match self {
+            Place::Windows => {
+                let name = format!("name=odd-{}", spec.replace('/', "-"));
+                words(&["advfirewall", "firewall", "delete", "rule", &name])
+            }
+            Place::Ufw => words(&["delete", "allow", spec]),
+            Place::Permanent => words(&["--permanent", &format!("--remove-port={spec}")]),
+            Place::Runtime => words(&[&format!("--remove-port={spec}")]),
+        }
+    }
+
+    /// The rules for exactly this port, as the arguments that make them.
+    fn rules(self, ctx: &Ctx<'_>, spec: &str) -> Result<Vec<Vec<String>>> {
+        let there = match self {
+            Place::Windows => {
+                let name = format!("name=odd-{}", spec.replace('/', "-"));
+                let show = ["advfirewall", "firewall", "show", "rule", &name];
+                ctx.query("netsh", &show)?.success()
+            }
+            Place::Ufw => {
+                let out = ctx.query("ufw", &["show", "added"])?;
+                if !out.success() {
+                    bail!("odd could not read the rules of ufw: {}", out.reason());
+                }
+                return Ok(out
+                    .stdout
+                    .lines()
+                    .filter_map(|l| ufw_rule(l, spec))
+                    .collect());
+            }
+            Place::Permanent | Place::Runtime => {
+                let ask = format!("--query-port={spec}");
+                let args = match self {
+                    Place::Permanent => vec!["--permanent", &ask],
+                    _ => vec![ask.as_str()],
+                };
+                let out = ctx.query("firewall-cmd", &args)?;
+                match out.stdout.trim() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => bail!(
+                        "odd could not read the rules of firewalld: {}",
+                        out.reason()
+                    ),
+                }
+            }
+        };
+        Ok(if there {
+            vec![self.open(spec)]
+        } else {
+            Vec::new()
+        })
+    }
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The arguments of a line of `ufw show added`, such as
+/// `ufw limit 22/tcp comment 'my ssh'`, when it is for exactly this port.
+fn ufw_rule(line: &str, spec: &str) -> Option<Vec<String>> {
+    let (rule, comment) = match line.split_once(" comment '") {
+        Some((rule, comment)) => (rule, Some(comment.trim_end().trim_end_matches('\''))),
+        None => (line, None),
+    };
+    let mut args: Vec<&str> = rule
+        .trim()
+        .strip_prefix("ufw ")?
+        .split_whitespace()
+        .collect();
+    match args[..] {
+        [_, port] if port == spec => {}
+        [_, "log" | "log-all", port] if port == spec => {}
+        _ => return None,
+    }
+    if let Some(comment) = comment {
+        args.extend(["comment", comment]);
+    }
+    Some(words(&args))
+}
+
+/// The firewall that runs. Empty on a Linux with no firewall.
+fn places(ctx: &Ctx<'_>) -> Result<Vec<Place>> {
+    if ctx.host.os == Os::Windows {
+        return Ok(vec![Place::Windows]);
+    }
+    if ctx.runner.on_path("ufw") {
+        let out = ctx.query("ufw", &["status"])?;
+        if !out.success() {
+            bail!("odd could not read the state of ufw: {}", out.reason());
+        }
+        if out.stdout.contains("Status: active") {
+            return Ok(vec![Place::Ufw]);
+        }
     }
     if ctx.runner.on_path("firewall-cmd")
         && ctx.query("firewall-cmd", &["--state"])?.stdout.trim() == "running"
     {
-        return Ok(Some(Kind::Firewalld));
+        return Ok(vec![Place::Permanent, Place::Runtime]);
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 
-type Steps = Vec<(String, Vec<String>)>;
-
-/// The commands that open, and the commands that close, a port.
-fn commands(kind: Kind, port: u16, proto: &str) -> (Steps, Steps) {
-    let v = |p: &str, a: &[&str]| {
-        (
-            p.to_owned(),
-            a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
-        )
-    };
-    let spec = format!("{port}/{proto}");
-    match kind {
-        Kind::Netsh => {
-            let name = format!("name=odd-{port}-{proto}");
-            let protocol = format!("protocol={}", proto.to_uppercase());
-            let local = format!("localport={port}");
-            (
-                vec![v(
-                    "netsh",
-                    &[
-                        "advfirewall",
-                        "firewall",
-                        "add",
-                        "rule",
-                        &name,
-                        "dir=in",
-                        "action=allow",
-                        &protocol,
-                        &local,
-                    ],
-                )],
-                vec![v(
-                    "netsh",
-                    &["advfirewall", "firewall", "delete", "rule", &name],
-                )],
-            )
+/// The port that a step closes, as `22/tcp`. None for another step.
+fn port_of(step: &Undo) -> Option<String> {
+    match step {
+        Undo::Call { action, arg } if action == "close" => {
+            arg.split_once(" in ").map(|(spec, _)| spec.to_owned())
         }
-        Kind::Ufw => (
-            vec![v("ufw", &["allow", &spec])],
-            vec![v("ufw", &["delete", "allow", &spec])],
-        ),
-        // The rules of now and the permanent rules are two sets. A reload
-        // would copy one to the other, and drop each rule that is only for now.
-        Kind::Firewalld => (
-            vec![
-                v(
-                    "firewall-cmd",
-                    &["--permanent", &format!("--add-port={spec}")],
-                ),
-                v("firewall-cmd", &[&format!("--add-port={spec}")]),
-            ],
-            vec![
-                v(
-                    "firewall-cmd",
-                    &["--permanent", &format!("--remove-port={spec}")],
-                ),
-                v("firewall-cmd", &[&format!("--remove-port={spec}")]),
-            ],
-        ),
+        // The form of version 2026.12.1.
+        Undo::Run { args, .. } => args.iter().find_map(|a| {
+            a.strip_prefix("name=odd-")
+                .map(|r| r.replacen('-', "/", 1))
+                .or_else(|| a.strip_prefix("--remove-port=").map(str::to_owned))
+                .or_else(|| {
+                    (args.first().map(String::as_str) == Some("delete") && a.contains('/'))
+                        .then(|| a.clone())
+                })
+        }),
+        _ => None,
     }
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<()> {
     let mut ports: Vec<String> = state::steps(ctx, NAME)?
-        .into_iter()
-        .filter_map(|s| match s {
-            Undo::Run { args, .. } => args.iter().find_map(|a| {
-                a.strip_prefix("name=odd-")
-                    .map(|r| r.replacen('-', "/", 1))
-                    .or_else(|| a.strip_prefix("--remove-port=").map(str::to_owned))
-                    .or_else(|| {
-                        (args.first().map(String::as_str) == Some("delete") && a.contains('/'))
-                            .then(|| a.clone())
-                    })
-            }),
-            _ => None,
-        })
+        .iter()
+        .filter_map(port_of)
         .collect();
     ports.dedup();
     if ports.is_empty() {
@@ -233,8 +374,7 @@ mod tests {
 
     #[test]
     fn windows_adds_a_named_rule() {
-        let mut t = TestCtx::new(Os::Windows);
-        t.runner.answer("netsh", &[], Output::ok("Ok."));
+        let mut t = windows();
         assert_eq!(odd(&mut t, &["open", "3000"]), Exit::Done);
         assert!(ran(
             &t,
@@ -265,9 +405,130 @@ mod tests {
             .answer("ufw", &["status"], Output::ok("Status: active\n"));
         t.runner.answer("ufw", &["allow"], Output::ok(""));
         t.runner.answer("ufw", &["delete"], Output::ok(""));
+        t.runner.answer("ufw", &["show"], Output::ok("(None)\n"));
+        t.runner.answer("firewall-cmd", &[], Output::ok("no\n"));
         t.runner
-            .answer("firewall-cmd", &[], Output::ok("running\n"));
+            .answer("firewall-cmd", &["--state"], Output::ok("running\n"));
         t
+    }
+
+    /// A Windows with no rule of odd.
+    fn windows() -> TestCtx {
+        let t = TestCtx::new(Os::Windows);
+        t.runner.answer("netsh", &[], Output::ok("Ok."));
+        t.runner.answer(
+            "netsh",
+            &["advfirewall", "firewall", "show"],
+            Output::fail(1, "No rules match the specified criteria."),
+        );
+        t
+    }
+
+    /// The rules that ufw shows from now on.
+    fn ufw_has(t: &TestCtx, rules: &str) {
+        t.runner.answer("ufw", &["show"], Output::ok(rules));
+    }
+
+    #[test]
+    fn undo_keeps_a_port_that_was_open_before() {
+        for rule in [
+            "ufw allow 22/tcp",
+            "ufw limit 22/tcp",
+            "ufw allow log 22/tcp comment 'my ssh'",
+        ] {
+            let mut t = linux(true, false);
+            ufw_has(
+                &t,
+                &format!("Added user rules (see 'ufw status' for running firewall):\n{rule}\n"),
+            );
+            assert_eq!(odd(&mut t, &["open", "22"]), Exit::Done);
+            assert!(t.output().contains("open already"), "{}", t.output());
+            odd(&mut t, &["--undo"]);
+            assert!(!ran(&t, &["ufw", "allow"]), "{rule}");
+            assert!(!ran(&t, &["ufw", "delete"]), "{rule}");
+        }
+    }
+
+    #[test]
+    fn undo_keeps_a_firewalld_port_that_was_open_only_for_now() {
+        let mut t = linux(false, true);
+        t.runner.answer(
+            "firewall-cmd",
+            &["--query-port=22/tcp"],
+            Output::ok("yes\n"),
+        );
+        odd(&mut t, &["open", "22"]);
+        let ask = ["--permanent", "--query-port=22/tcp"];
+        t.runner.answer("firewall-cmd", &ask, Output::ok("yes\n"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(ran(
+            &t,
+            &["firewall-cmd", "--permanent", "--remove-port=22/tcp"]
+        ));
+        assert!(!ran(&t, &["firewall-cmd", "--remove-port=22/tcp"]));
+    }
+
+    #[test]
+    fn undo_puts_back_a_ufw_rule_that_denied_the_port() {
+        let mut t = linux(true, false);
+        ufw_has(&t, "ufw deny 22/tcp comment 'not here'\n");
+        t.runner.answer("ufw", &["deny"], Output::ok(""));
+        odd(&mut t, &["open", "22"]);
+        ufw_has(&t, "ufw allow 22/tcp\n");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        let calls = t.runner.calls();
+        assert_eq!(
+            calls.last().unwrap()[..],
+            ["ufw", "deny", "22/tcp", "comment", "not here"]
+        );
+        assert!(ran(&t, &["ufw", "delete", "allow", "22/tcp"]));
+    }
+
+    #[test]
+    fn a_rule_for_another_port_does_not_count() {
+        for other in [
+            "ufw allow 2222/tcp",
+            "ufw allow 22/udp",
+            "ufw allow from 10.0.0.5 to any port 22 proto tcp",
+        ] {
+            assert_eq!(ufw_rule(other, "22/tcp"), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_firewall_that_does_not_answer_is_an_error() {
+        let mut t = linux(true, false);
+        t.runner.answer(
+            "ufw",
+            &["status"],
+            Output::fail(1, "ERROR: You need to be root"),
+        );
+        assert_eq!(odd(&mut t, &["open", "22"]), Exit::Failed);
+        assert!(t.output().contains("You need to be root"), "{}", t.output());
+    }
+
+    #[test]
+    fn undo_reads_the_record_of_the_last_release() {
+        let mut t = linux(true, false);
+        for program in ["ufw", "firewall-cmd"] {
+            let args = match program {
+                "ufw" => words(&["delete", "allow", "80/tcp"]),
+                _ => words(&["--permanent", "--remove-port=81/tcp"]),
+            };
+            let step = Undo::Run {
+                program: program.into(),
+                args,
+            };
+            state::record(&mut t.ctx(), NAME, step).unwrap();
+        }
+        odd(&mut t, &["list"]);
+        assert_eq!(t.output(), "80/tcp\n81/tcp\n");
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(ran(&t, &["ufw", "delete", "allow", "80/tcp"]));
+        assert!(ran(
+            &t,
+            &["firewall-cmd", "--permanent", "--remove-port=81/tcp"]
+        ));
     }
 
     #[test]
@@ -293,6 +554,16 @@ mod tests {
     fn firewalld_keeps_the_rules_that_are_only_for_now() {
         let mut t = linux(false, true);
         odd(&mut t, &["open", "8080"]);
+        t.runner.answer(
+            "firewall-cmd",
+            &["--permanent", "--query-port=8080/tcp"],
+            Output::ok("yes\n"),
+        );
+        t.runner.answer(
+            "firewall-cmd",
+            &["--query-port=8080/tcp"],
+            Output::ok("yes\n"),
+        );
         odd(&mut t, &["--undo"]);
         assert!(ran(
             &t,
@@ -314,14 +585,14 @@ mod tests {
     fn undo_closes_the_port() {
         let mut t = linux(true, false);
         odd(&mut t, &["open", "8080"]);
+        ufw_has(&t, "ufw allow 8080/tcp\n");
         odd(&mut t, &["--undo"]);
         assert!(ran(&t, &["ufw", "delete", "allow", "8080/tcp"]));
     }
 
     #[test]
     fn close_removes_the_rule() {
-        let mut t = TestCtx::new(Os::Windows);
-        t.runner.answer("netsh", &[], Output::ok("Ok."));
+        let mut t = windows();
         odd(&mut t, &["close", "3000"]);
         assert!(ran(
             &t,
@@ -340,11 +611,10 @@ mod tests {
     fn list_shows_the_open_ports() {
         for (os, ufw) in [(Os::Windows, false), (Os::Linux, true), (Os::Linux, false)] {
             let mut t = if os == Os::Windows {
-                TestCtx::new(os)
+                windows()
             } else {
                 linux(ufw, !ufw)
             };
-            t.runner.answer("netsh", &[], Output::ok("Ok."));
             odd(&mut t, &["open", "3000"]);
             t.out.clear();
             odd(&mut t, &["list"]);
