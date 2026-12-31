@@ -60,6 +60,17 @@ line=$(echo "$out" | sed -n 's/.* sh -s -- //p')
 eval "set -- $line"
 [ $# = 4 ] && [ "$3" = "it's a b" ] && [ -z "$4" ] || fail "the line has other arguments: $line"
 
+# a_script_that_is_cut_does_nothing
+home="$work/home7"; mkdir -p "$home"
+size=$(wc -c < "$root/install.sh")
+start=$(grep -n '^{$' "$root/install.sh" | cut -d: -f1)
+[ -n "$start" ] || fail "the script has no group"
+for lines in "$start" 60 90 120; do
+    if head -n "$lines" "$root/install.sh" | HOME="$home" sh >/dev/null 2>&1; then fail "a script of $lines lines exited 0"; fi
+done
+if head -c $((size - 2)) "$root/install.sh" | HOME="$home" sh >/dev/null 2>&1; then fail "a script with no end exited 0"; fi
+[ -z "$(ls -A "$home")" ] || fail "a script that is cut installed something"
+
 # a_new_odd_that_does_not_run_keeps_the_old_one
 # Another folder holds this release, because the checksum must be correct.
 mkdir "$release/broken"

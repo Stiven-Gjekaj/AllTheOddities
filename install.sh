@@ -12,6 +12,10 @@
 
 set -eu
 
+# With curl | sh, the shell runs each line when it arrives. It runs a group
+# only after the last brace, so a download that is cut does nothing.
+{
+
 repo=https://github.com/Stiven-Gjekaj/AllTheOddities
 script=https://raw.githubusercontent.com/Stiven-Gjekaj/AllTheOddities/main/install.sh
 if [ -n "${ODD_BASE_URL:-}" ]; then
@@ -118,3 +122,5 @@ mv -f "$new" "$dir/odd"
 echo "odd is in $dir/odd."
 "$dir/odd" path add "$dir" --yes || echo "Add $dir to PATH to run odd from any directory." >&2
 "$dir/odd" --version
+
+}
