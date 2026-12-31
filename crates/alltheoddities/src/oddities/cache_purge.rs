@@ -79,6 +79,7 @@ impl Oddity for CachePurge {
             return Ok(Exit::Done);
         }
         let mut freed = 0;
+        let mut failed = false;
         for (name, path) in &caches {
             let (bytes, files) = size(path);
             let line = format!(
@@ -94,9 +95,17 @@ impl Oddity for CachePurge {
                 || !only.is_empty()
                 || ctx.ask.yes_no(&format!("Delete {line}?"), false);
             if take {
-                ctx.remove_dir(path)?;
-                ctx.done(&format!("Deleted {name}: {}", human(bytes)));
-                freed += bytes;
+                match ctx.remove_dir(path) {
+                    Ok(()) => {
+                        ctx.done(&format!("Deleted {name}: {}", human(bytes)));
+                        freed += bytes;
+                    }
+                    Err(e) => {
+                        failed = true;
+                        ctx.say(&format!("odd did not delete all of {name}: {e:#}"));
+                        freed += bytes.saturating_sub(size(path).0);
+                    }
+                }
             }
         }
         if ctx.dry_run {
@@ -107,7 +116,7 @@ impl Oddity for CachePurge {
                 human(freed)
             ));
         }
-        Ok(Exit::Done)
+        Ok(if failed { Exit::Failed } else { Exit::Done })
     }
 }
 
@@ -340,5 +349,30 @@ mod tests {
         assert_eq!(odd(&mut t, &["--only", "pip"]), Exit::Done);
         assert!(t.output().contains("pip has no cache"), "{}", t.output());
         assert!(!t.output().contains("Freed"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_that_fails_does_not_stop_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = TestCtx::new(Os::Linux);
+        let npm = fill(&t, ".npm/_cacache", 10);
+        let pip = fill(&t, ".cache/pip", 20);
+        let mode = |m| {
+            let m = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(npm.join("x"), m).unwrap();
+        };
+        mode(0o555);
+        // Root can delete the file, so root cannot run this test.
+        if std::fs::write(npm.join("x/probe"), "").is_ok() {
+            return;
+        }
+        let exit = odd(&mut t, &["--all"]);
+        mode(0o755);
+        assert_eq!(exit, Exit::Failed);
+        assert!(!pip.exists() && npm.join("x/blob").exists());
+        let out = t.output();
+        assert!(out.contains("not delete all of npm"), "{out}");
+        assert!(out.contains("Freed 20 B"), "{out}");
     }
 }
