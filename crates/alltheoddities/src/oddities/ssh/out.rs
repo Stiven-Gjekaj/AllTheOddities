@@ -1,6 +1,6 @@
 //! The "out" part of `odd ssh`: connect from this computer to GitHub.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::ArgMatches;
@@ -11,6 +11,7 @@ use crate::host::Os;
 use crate::state;
 
 use super::NAME;
+use super::server::run_ok;
 
 /// Does the out part. Gives `Exit::Failed` when GitHub does not accept the key.
 pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
@@ -20,17 +21,21 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         ctx.say("Run odd ssh --out without sudo, so the key belongs to you. It changed nothing.");
         return Ok(Exit::Usage);
     }
-    let key = super::key_path(m, ctx);
+    let key = full_path(super::key_path(m, ctx), ctx.host.os)?;
     let os = ctx.host.os;
-    let ssh_dir = key
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| ctx.home.join(".ssh"));
+    let identity = identity(&key, os)?;
+    let ssh_dir = ctx.home.join(".ssh");
 
-    // 1. The directory. SSH refuses keys in a directory that others can read.
+    // 1. The directory. SSH refuses a directory that others can write to.
     ctx.make_dir(&ssh_dir)?;
     if os != Os::Windows {
         chmod(ctx, "700", &ssh_dir)?;
+    }
+    // The key can be in another directory. One that is there can be for other
+    // people too, so odd does not change its mode.
+    let dir = key.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir.filter(|d| !d.exists()) {
+        ctx.make_private_dir(dir)?;
     }
 
     // 2. The key. A key that exists is kept: a deleted key cannot come back.
@@ -58,10 +63,7 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         "Host github.com".to_owned(),
         "    HostName github.com".to_owned(),
         "    User git".to_owned(),
-        format!(
-            "    IdentityFile {}",
-            key.to_string_lossy().replace('\\', "/")
-        ),
+        format!("    IdentityFile {identity}"),
         "    IdentitiesOnly yes".to_owned(),
         "    AddKeysToAgent yes".to_owned(),
     ];
@@ -83,11 +85,18 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     }
 
     // 4. The agent.
-    agent(ctx, &key)?;
+    let mut good = true;
+    if let Err(e) = agent(ctx, &key) {
+        ctx.say(&format!("odd {NAME}: {e:#}"));
+        good = false;
+    }
 
     // 5. Git on Windows.
-    if os == Os::Windows {
-        git_ssh(ctx)?;
+    if os == Os::Windows
+        && let Err(e) = git_ssh(ctx)
+    {
+        ctx.say(&format!("odd {NAME}: {e:#}"));
+        good = false;
     }
 
     // 6. GitHub.
@@ -112,12 +121,44 @@ pub fn run(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
     let text = format!("{}{}", out.stdout, out.stderr);
     if text.contains("successfully authenticated") {
         ctx.say("GitHub accepts the key.");
-        Ok(Exit::Done)
+        Ok(if good { Exit::Done } else { Exit::Failed })
     } else {
         ctx.say("GitHub does not accept the key yet:");
         ctx.say(text.trim());
         Ok(Exit::Failed)
     }
+}
+
+/// The absolute path of the key. The config needs it: SSH reads a relative
+/// path from the directory that a person is in.
+fn full_path(key: PathBuf, os: Os) -> Result<PathBuf> {
+    // The tests give a path of Windows on another system too.
+    let drive = os == Os::Windows && key.to_string_lossy().chars().nth(1) == Some(':');
+    if drive {
+        return Ok(key);
+    }
+    Ok(std::path::absolute(&key)?)
+}
+
+/// The path of the key as a value in the config of SSH. Without the quotes, a
+/// space in the path is a fault, and then SSH stops for each host.
+fn identity(key: &Path, os: Os) -> Result<String> {
+    let path = key.to_string_lossy();
+    let path = match os {
+        Os::Windows => path.replace('\\', "/"),
+        _ => path.into_owned(),
+    };
+    // SSH has no safe form for these in a value with quotes.
+    if path.contains(['"', '\\', '\u{fffd}'])
+        || path.contains("${")
+        || path.contains(char::is_control)
+    {
+        bail!(
+            "the config of SSH cannot hold the key path {path:?}. Give another path with \
+             --key. odd changed nothing."
+        );
+    }
+    Ok(format!("\"{}\"", path.replace('%', "%%")))
 }
 
 fn chmod(ctx: &mut Ctx<'_>, mode: &str, path: &Path) -> Result<()> {
@@ -169,12 +210,10 @@ fn agent(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
                     .query("sc", &["qc", "ssh-agent"])
                     .is_ok_and(|o| o.stdout.contains("DISABLED"));
                 if ctx.is_admin {
-                    ctx.change("sc", &["config", "ssh-agent", "start=", "auto"])?;
-                    ctx.change("sc", &["start", "ssh-agent"])?;
-                    ctx.say("The ssh-agent service runs, and starts with Windows.");
-                } else if !disabled {
-                    ctx.change("sc", &["start", "ssh-agent"])?;
-                } else {
+                    run_ok(ctx, "sc", &["config", "ssh-agent", "start=", "auto"])?;
+                    run_ok(ctx, "sc", &["start", "ssh-agent"])?;
+                    ctx.done("The ssh-agent service runs, and starts with Windows.");
+                } else if disabled || !ctx.change("sc", &["start", "ssh-agent"])?.success() {
                     ctx.say("The ssh-agent service is off. Run odd ssh --out one time as an administrator to turn it on.");
                     return Ok(());
                 }
@@ -185,6 +224,24 @@ fn agent(ctx: &mut Ctx<'_>, key: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The ssh that uses the agent of Windows: the one of Windows, or one that
+/// is not in the directory of Git, such as Win32-OpenSSH.
+fn windows_ssh(ctx: &Ctx<'_>) -> Option<String> {
+    const SSH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
+    if ctx.sys_path(SSH).exists() {
+        return Some(SSH.to_owned());
+    }
+    let found = ctx.query("where", &["ssh"]).ok()?;
+    let of_git = |path: &str| {
+        let path = path.to_lowercase();
+        path.contains(r"\git\") || path.contains(r"\usr\bin\")
+    };
+    let mut lines = found.stdout.lines().map(str::trim);
+    lines
+        .find(|l| !l.is_empty() && !of_git(l))
+        .map(str::to_owned)
 }
 
 /// Git for Windows has its own ssh, which does not use the agent of Windows.
@@ -201,25 +258,24 @@ fn git_ssh(ctx: &mut Ctx<'_>) -> Result<()> {
         ));
         return Ok(());
     }
-    let ssh = ctx
-        .query("where", &["ssh"])
-        .ok()
-        .and_then(|o| o.stdout.lines().next().map(str::trim).map(str::to_owned))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned())
-        .replace('\\', "/");
+    let Some(ssh) = windows_ssh(ctx) else {
+        ctx.say("Windows has no ssh of its own, so Git keeps the one that it uses.");
+        return Ok(());
+    };
+    // Git gives the value to a shell, which splits it at a space.
+    let mut ssh = ssh.replace('\\', "/");
+    if ssh.contains(' ') {
+        ssh = format!("\"{ssh}\"");
+    }
     let undo = ["config", "--global", "--unset", "core.sshCommand"];
     state::change_value(
         ctx,
         NAME,
         &["git", "config", "--global", "core.sshCommand"],
         ("git", undo.map(String::from).to_vec()),
-        &mut |ctx| {
-            ctx.change("git", &["config", "--global", "core.sshCommand", &ssh])
-                .map(|_| ())
-        },
+        &mut |ctx| run_ok(ctx, "git", &["config", "--global", "core.sshCommand", &ssh]),
     )?;
-    ctx.say(&format!("Git uses {ssh} now."));
+    ctx.done(&format!("Git uses {ssh} now."));
     Ok(())
 }
 
@@ -258,6 +314,8 @@ mod tests {
 
     const OK_TEXT: &str =
         "Hi you! You've successfully authenticated, but GitHub does not provide shell access.";
+
+    const WINDOWS_SSH: &str = "C:/Windows/System32/OpenSSH/ssh.exe";
 
     fn odd(t: &mut TestCtx, args: &[&str]) -> Exit {
         let argv = ["odd", "ssh", "--out"]
@@ -299,6 +357,11 @@ mod tests {
             &["config", "--global", "core.sshCommand"],
             Output::fail(1, ""),
         );
+        t.runner.answer(
+            "git",
+            &["config", "--global", "core.sshCommand", WINDOWS_SSH],
+            Output::ok(""),
+        );
         t.runner
             .answer("git", &["config", "--global", "--unset"], Output::ok(""));
         t.env.insert("USER".into(), "you".into());
@@ -320,6 +383,44 @@ mod tests {
         assert_eq!(odd(&mut t, &[]), Exit::Usage);
         assert!(t.runner.calls().is_empty());
         assert!(t.output().contains("without sudo"), "{}", t.output());
+    }
+
+    #[test]
+    fn the_key_option_keeps_the_mode_of_a_folder_that_was_there() {
+        let mut t = host(Os::Linux);
+        let shared = t.dir.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let key = shared.join("k").to_string_lossy().into_owned();
+        assert_eq!(odd(&mut t, &["--key", &key]), Exit::Done);
+        let ssh_dir = t.home().join(".ssh").to_string_lossy().into_owned();
+        let modes: Vec<_> = t.runner.calls();
+        let dirs: Vec<_> = modes.iter().filter(|c| c.contains(&"700".into())).collect();
+        assert_eq!(dirs, [&["chmod", "700", &ssh_dir].map(str::to_owned)]);
+    }
+
+    #[test]
+    fn a_folder_that_odd_makes_for_the_key_is_private() {
+        let mut t = host(Os::Linux);
+        let dir = t.dir.path().join("new");
+        let key = dir.join("k").to_string_lossy().into_owned();
+        assert_eq!(odd(&mut t, &["--key", &key]), Exit::Done);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn a_relative_key_path_becomes_absolute() {
+        let mut t = host(Os::Linux);
+        t.dry_run = true;
+        assert_eq!(odd(&mut t, &["--key", "k"]), Exit::Done);
+        let full = std::env::current_dir().unwrap().join("k");
+        let want = format!("-f {}", full.display());
+        assert!(t.output().contains(&want), "{}", t.output());
     }
 
     #[test]
@@ -393,28 +494,42 @@ mod tests {
     fn the_key_path_has_forward_slashes() {
         let mut t = host(Os::Windows);
         t.runner.with_path(&["git"]);
-        t.runner.answer(
-            "git",
-            &["config", "--global", "core.sshCommand", "C:"],
-            Output::ok(""),
-        );
         odd(&mut t, &["--key", r"C:\Users\you\.ssh\id_ed25519"]);
         assert!(
-            config(&t).contains("IdentityFile C:/Users/you/.ssh/id_ed25519"),
+            config(&t).contains("IdentityFile \"C:/Users/you/.ssh/id_ed25519\"\n"),
             "{}",
             config(&t)
         );
     }
 
     #[test]
+    fn the_key_path_in_the_config_has_quotes() {
+        for (path, want) in [
+            ("/a b/k", "\"/a b/k\""),
+            ("/a/50%d", "\"/a/50%%d\""),
+            ("/a#b/k", "\"/a#b/k\""),
+        ] {
+            assert_eq!(super::identity(path.as_ref(), Os::Linux).unwrap(), want);
+        }
+        let win = super::identity(r"C:\Users\Ann Lee\k".as_ref(), Os::Windows);
+        assert_eq!(win.unwrap(), "\"C:/Users/Ann Lee/k\"");
+    }
+
+    #[test]
+    fn a_key_path_that_the_config_cannot_hold_stops_before_a_change() {
+        for name in ["a\"b", "a\nHost *", "a${HOME}", r"a\b"] {
+            let mut t = host(Os::Linux);
+            let key = t.dir.path().join(name).to_string_lossy().into_owned();
+            assert_eq!(odd(&mut t, &["--key", &key]), Exit::Failed, "{name}");
+            assert!(t.runner.calls().is_empty(), "{name}");
+            assert!(!t.home().join(".ssh").exists(), "{name}");
+        }
+    }
+
+    #[test]
     fn windows_sets_git_ssh_only_when_unset() {
         let mut t = host(Os::Windows);
         t.runner.with_path(&["git"]);
-        t.runner.answer(
-            "git",
-            &["config", "--global", "core.sshCommand", "C:"],
-            Output::ok(""),
-        );
         odd(&mut t, &[]);
         let set = t
             .runner
@@ -437,6 +552,82 @@ mod tests {
                 .iter()
                 .any(|c| c.len() == 5 && c[0] == "git")
         );
+    }
+
+    #[test]
+    fn a_failed_step_on_windows_is_not_a_success() {
+        let stopped = Output::ok("        STATE              : 1  STOPPED\n");
+        let denied = Output {
+            stdout: "[SC] OpenService FAILED 5:\r\n\r\nAccess is denied.\r\n".into(),
+            ..Output::fail(5, "")
+        };
+        let set = ["config", "--global", "core.sshCommand", WINDOWS_SSH];
+
+        let mut t = host(Os::Windows);
+        t.runner.answer("sc", &["query"], stopped.clone());
+        t.runner.answer("sc", &["qc"], Output::ok(""));
+        t.runner.answer("sc", &["config"], Output::ok(""));
+        t.runner.answer("sc", &["start"], denied.clone());
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.output().contains("service runs"), "{}", t.output());
+        assert!(t.output().contains("FAILED 5"), "{}", t.output());
+        assert!(t.output().contains("GitHub accepts"), "{}", t.output());
+
+        let mut t = host(Os::Windows);
+        t.runner.with_path(&["git"]);
+        t.runner
+            .answer("git", &set, Output::fail(255, "could not lock config file"));
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.output().contains("Git uses"), "{}", t.output());
+        assert!(t.output().contains("could not lock"), "{}", t.output());
+
+        // A person who is no administrator may not start the service.
+        let mut t = host(Os::Windows);
+        t.is_admin = false;
+        t.runner.answer("sc", &["query"], stopped);
+        t.runner.answer("sc", &["qc"], Output::ok(""));
+        t.runner.answer("sc", &["start"], denied);
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        assert!(t.output().contains("administrator"), "{}", t.output());
+        assert!(!t.runner.calls().iter().any(|c| c[0] == "ssh-add"));
+    }
+
+    /// The value that odd gives to `core.sshCommand`, with these lines of
+    /// `where ssh`.
+    fn ssh_of_git(lines: &str, windows_has_it: bool) -> (Option<String>, String) {
+        let mut t = host(Os::Windows);
+        t.runner.with_path(&["git"]);
+        t.runner.answer("where", &[], Output::ok(lines));
+        let get = ["config", "--global", "core.sshCommand"];
+        for value in [
+            "C:/Program Files/Git/usr/bin/ssh.exe",
+            "\"C:/Program Files/OpenSSH/ssh.exe\"",
+        ] {
+            t.runner
+                .answer("git", &[&get[..], &[value]].concat(), Output::ok(""));
+        }
+        if windows_has_it {
+            let path = t.sys(r"C:\Windows\System32\OpenSSH\ssh.exe");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        super::git_ssh(&mut t.ctx()).unwrap();
+        let calls = t.runner.calls();
+        let set = calls.into_iter().find(|c| c.len() == 5 && c[0] == "git");
+        (set.map(|c| c[4].clone()), t.output())
+    }
+
+    #[test]
+    fn git_gets_the_ssh_of_windows_and_not_its_own() {
+        let git = "C:\\Program Files\\Git\\usr\\bin\\ssh.exe\r\n";
+        let winget = "C:\\Program Files\\OpenSSH\\ssh.exe\r\n";
+        let (set, _) = ssh_of_git(git, true);
+        assert_eq!(set.as_deref(), Some(WINDOWS_SSH));
+        let (set, _) = ssh_of_git(&format!("{git}{winget}"), false);
+        assert_eq!(set.unwrap(), "\"C:/Program Files/OpenSSH/ssh.exe\"");
+        let (set, out) = ssh_of_git(git, false);
+        assert_eq!(set, None);
+        assert!(out.contains("no ssh of its own"), "{out}");
     }
 
     #[test]

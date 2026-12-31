@@ -10,6 +10,7 @@ use crate::host::Os;
 use crate::state::{self, Undo};
 
 use super::NAME;
+use super::interrupt::Hold;
 
 /// The CLI inside the app of the macOS package. The package does not put
 /// it on PATH.
@@ -18,6 +19,7 @@ const WINDOWS_CLI: &str = r"C:\Program Files\Tailscale\tailscale.exe";
 const MAC_PKG: &str = "https://pkgs.tailscale.com/stable/Tailscale-latest-macos.pkg";
 const KEYS_PAGE: &str = "https://login.tailscale.com/admin/settings/keys";
 const STATIC_URL: &str = "https://pkgs.tailscale.com/stable/tailscale_latest_";
+const SCRIPT_URL: &str = "https://tailscale.com/install.sh";
 /// The value of `ID` in `/etc/os-release` for each Linux that the install
 /// script of Tailscale knows. The script stops on each other value.
 const SCRIPT_DISTROS: &[&str] = &[
@@ -135,6 +137,24 @@ fn install_static(ctx: &mut Ctx<'_>, arch: &str) -> Result<String> {
     Ok(dir.join("tailscale").to_string_lossy().into_owned())
 }
 
+/// Runs the install script of Tailscale for Linux. odd gets all of it first:
+/// with `curl | sh`, a download that fails is an empty script, which succeeds.
+fn run_script(ctx: &mut Ctx<'_>) -> Result<()> {
+    if ctx.dry_run {
+        ctx.say(&format!("would run: the script {SCRIPT_URL}"));
+        return Ok(());
+    }
+    let script = ctx.http.get(SCRIPT_URL)?;
+    if !script.starts_with("#!") {
+        bail!("{SCRIPT_URL} did not give a script");
+    }
+    let out = ctx.change("sh", &["-c", &script])?;
+    if !out.success() {
+        bail!("{}", out.reason());
+    }
+    Ok(())
+}
+
 /// Installs Tailscale. Gives the path of the CLI when the place of the CLI
 /// is not a usual place.
 fn install(ctx: &mut Ctx<'_>) -> Result<Option<String>> {
@@ -150,12 +170,10 @@ fn install(ctx: &mut Ctx<'_>) -> Result<Option<String>> {
                 ctx.say("The install script of Tailscale does not know this Linux. odd uses the static binaries.");
                 return install_static(ctx, arch).map(Some);
             }
-            let out = ctx.change(
-                "sh",
-                &["-c", "curl -fsSL https://tailscale.com/install.sh | sh"],
-            )?;
-            if !out.success() {
-                ctx.say("The install script of Tailscale failed. odd uses the static binaries.");
+            if let Err(e) = run_script(ctx) {
+                ctx.say(&format!(
+                    "The install script of Tailscale failed: {e:#}. odd uses the static binaries."
+                ));
                 return install_static(ctx, arch).map(Some);
             }
         }
@@ -278,6 +296,22 @@ fn start_daemon(ctx: &mut Ctx<'_>, cli: &str) -> Result<()> {
 struct KeyFile {
     dir: PathBuf,
     file: PathBuf,
+    _hold: Hold,
+}
+
+/// Deletes the key folders that older runs left. The name has the number of
+/// the process, and one `odd ssh` runs at a time.
+pub fn delete_old_keys(ctx: &mut Ctx<'_>) {
+    let Ok(entries) = std::fs::read_dir(&ctx.state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry.file_name().to_string_lossy().starts_with("key-");
+        if old && let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            let path = entry.path();
+            ctx.say(&format!("odd could not delete {}: {e}", path.display()));
+        }
+    }
 }
 
 impl KeyFile {
@@ -285,35 +319,20 @@ impl KeyFile {
         let dir = ctx.state_dir.join(format!("key-{}", std::process::id()));
         let file = dir.join("authkey");
         let _ = std::fs::remove_dir_all(&dir);
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&file)?;
-            f.write_all(key.as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(&file, key)?;
-        }
-        let guard = KeyFile { dir, file };
+        ctx.make_private_dir(&dir)?;
+        let guard = KeyFile {
+            dir,
+            file,
+            _hold: Hold::start(),
+        };
         if ctx.host.os == Os::Windows {
+            // The key gets the rights of the folder from its first moment.
             let user = ctx.env.get("USERNAME").cloned().unwrap_or_default();
-            let f = guard.file.to_string_lossy().into_owned();
-            ctx.change(
-                "icacls",
-                &[&f, "/inheritance:r", "/grant:r", &format!("{user}:F")],
-            )?;
+            let d = guard.dir.to_string_lossy().into_owned();
+            let rights = format!("{user}:(OI)(CI)F");
+            super::server::run_ok(ctx, "icacls", &[&d, "/inheritance:r", "/grant:r", &rights])?;
         }
+        ctx.write_private(&guard.file, key)?;
         Ok(guard)
     }
 }
@@ -322,6 +341,41 @@ impl Drop for KeyFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The state of tailscaled, such as `Running` or `NeedsLogin`.
+fn backend_state(ctx: &Ctx<'_>, cli: &str) -> String {
+    ctx.query(cli, &["status", "--json"])
+        .ok()
+        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["BackendState"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The steps that give back the state that was there. A computer that was on
+/// a tailnet stays on it.
+fn undo_steps(cli: &str, state: &str, ssh_was_off: bool) -> Vec<Undo> {
+    let step = |args: &[&str]| Undo::Run {
+        program: cli.to_owned(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+    };
+    let mut steps = match state {
+        "Running" | "Starting" | "NeedsMachineAuth" => vec![],
+        "Stopped" => vec![step(&["down"])],
+        _ => return vec![step(&["logout"])],
+    };
+    if ssh_was_off {
+        steps.push(step(&["set", "--ssh=false"]));
+    }
+    steps
+}
+
+/// True when the settings say that Tailscale SSH is off.
+fn ssh_is_off(ctx: &Ctx<'_>, cli: &str) -> bool {
+    ctx.query(cli, &["debug", "prefs"])
+        .ok()
+        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.stdout).ok())
+        .is_some_and(|v| v["RunSSH"] == false)
 }
 
 /// Joins the tailnet, and prints how to connect.
@@ -368,14 +422,15 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     if ctx.host.os == Os::Linux {
         start_daemon(ctx, &cli)?;
     }
-    state::record(
-        ctx,
-        NAME,
-        Undo::Run {
-            program: cli.clone(),
-            args: vec!["logout".into()],
-        },
-    )?;
+    crate::session::warn(ctx, "a change to Tailscale");
+    let before = backend_state(ctx, &cli);
+    let ssh_was_off = args.contains(&"--ssh".into()) && ssh_is_off(ctx, &cli);
+    let steps = undo_steps(&cli, &before, ssh_was_off);
+    let known = state::steps(ctx, NAME)?;
+    let new: Vec<Undo> = steps.into_iter().filter(|s| !known.contains(s)).collect();
+    for step in &new {
+        state::record(ctx, NAME, step.clone())?;
+    }
     if ctx.dry_run {
         ctx.say(&format!(
             "would run: {cli} up --auth-key=file:<a file that only you can read>"
@@ -392,6 +447,15 @@ pub fn join(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     let out = ctx.change(&cli, &refs)?;
     drop(guard);
     if !out.success() {
+        // `up` can stop before a change, or it can join and then fail. After
+        // the first one, undo has nothing to do.
+        let now = backend_state(ctx, &cli);
+        let same = !now.is_empty() && now == before;
+        if same || matches!(now.as_str(), "NeedsLogin" | "NoState") {
+            for step in &new {
+                state::forget(ctx, NAME, step)?;
+            }
+        }
         bail!("tailscale up failed: {}", out.reason());
     }
 
@@ -428,6 +492,8 @@ mod tests {
     const STATUS: &str =
         r#"{"Self":{"DNSName":"box.tail1234.ts.net.","TailscaleIPs":["100.64.0.7","fd7a::7"]}}"#;
 
+    const SCRIPT: &str = "#!/bin/sh\necho install it\n";
+
     fn odd(t: &mut TestCtx, args: &[&str]) -> Exit {
         let argv = ["odd", "ssh", "--tailscale"]
             .iter()
@@ -444,6 +510,7 @@ mod tests {
         t.runner
             .answer("tailscale", &["status"], Output::ok(STATUS));
         t.runner.answer("tailscale", &["logout"], Output::ok(""));
+        t.runner.answer("tailscale", &["debug"], Output::ok("{}"));
         t.runner.answer("icacls", &[], Output::ok(""));
         t.env.insert("USER".into(), "you".into());
         t
@@ -557,10 +624,39 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.ask.push("y");
         t.ask.push("");
+        t.http.page(super::SCRIPT_URL, SCRIPT);
         t.runner.answer("sh", &["-c"], Output::ok(""));
         odd(&mut t, &[]);
         let sh = t.runner.calls().into_iter().find(|c| c[0] == "sh").unwrap();
-        assert!(sh[2].contains("https://tailscale.com/install.sh"), "{sh:?}");
+        assert_eq!(sh[2], SCRIPT);
+    }
+
+    #[test]
+    fn a_dry_run_names_the_install_script_and_does_not_print_it() {
+        let mut t = bare_linux("ubuntu");
+        t.dry_run = true;
+        t.http.page(super::SCRIPT_URL, SCRIPT);
+        t.ask.push("y");
+        t.ask.push("");
+        odd(&mut t, &[]);
+        assert!(t.output().contains(super::SCRIPT_URL), "{}", t.output());
+        assert!(!t.output().contains("install it"), "{}", t.output());
+    }
+
+    #[test]
+    fn no_install_script_takes_the_static_binaries() {
+        // The site can also answer with a page for a person.
+        for page in [None, Some("<html>Try again later</html>")] {
+            let mut t = bare_linux("ubuntu");
+            if let Some(page) = page {
+                t.http.page(super::SCRIPT_URL, page);
+            }
+            t.ask.push("y");
+            t.ask.push("");
+            assert_eq!(odd(&mut t, &[]), Exit::Done);
+            assert!(!t.runner.calls().iter().any(|c| c[0] == "sh"));
+            tar_call(&t);
+        }
     }
 
     /// A Linux with no Tailscale, that serves each static archive.
@@ -606,6 +702,7 @@ mod tests {
     #[test]
     fn a_failed_install_script_takes_the_static_binaries() {
         let mut t = bare_linux("ubuntu");
+        t.http.page(super::SCRIPT_URL, SCRIPT);
         t.runner
             .answer("sh", &["-c"], Output::fail(1, "no repository"));
         t.ask.push("y");
@@ -719,6 +816,119 @@ mod tests {
         assert_eq!(super::static_arch("x86_64"), Some("amd64"));
         assert_eq!(super::static_arch("aarch64"), Some("arm64"));
         assert_eq!(super::static_arch("riscv64"), None);
+    }
+
+    /// The undo steps after a run on a computer with this state of Tailscale.
+    fn steps_after(state: &str, up: Output, prefs: &str, args: &[&str]) -> Vec<String> {
+        let mut t = host(Os::Linux);
+        let status = STATUS.replacen('{', &format!("{{\"BackendState\":\"{state}\","), 1);
+        t.runner
+            .answer("tailscale", &["status"], Output::ok(&status));
+        t.runner
+            .answer("tailscale", &["debug", "prefs"], Output::ok(prefs));
+        t.runner.answer("tailscale", &["up"], up);
+        t.ask.push(KEY);
+        odd(&mut t, args);
+        let steps = crate::state::steps(&t.ctx(), "ssh").unwrap();
+        steps
+            .into_iter()
+            .map(|s| match s {
+                crate::state::Undo::Run { args, .. } => args.join(" "),
+                _ => panic!("{s:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn undo_keeps_a_tailnet_login_that_was_there() {
+        for state in ["Running", "Starting", "NeedsMachineAuth"] {
+            assert!(steps_after(state, Output::ok(""), "", &[]).is_empty());
+        }
+        assert_eq!(steps_after("Stopped", Output::ok(""), "", &[]), ["down"]);
+        for state in ["NeedsLogin", "NoState"] {
+            assert_eq!(steps_after(state, Output::ok(""), "", &[]), ["logout"]);
+        }
+    }
+
+    #[test]
+    fn a_failed_join_leaves_no_undo_step() {
+        let refused = || Output::fail(1, "changing settings needs all flags");
+        let ssh = &["--tailscale-ssh"][..];
+        let off = "{\"RunSSH\": false}";
+        for state in ["Running", "Stopped", "NeedsLogin"] {
+            assert!(
+                steps_after(state, refused(), off, ssh).is_empty(),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_turns_off_the_tailscale_ssh_that_odd_turned_on() {
+        let ssh = &["--tailscale-ssh"][..];
+        for (state, prefs, want) in [
+            ("Running", "{\"RunSSH\": false}", &["set --ssh=false"][..]),
+            ("Running", "{\"RunSSH\": true}", &[]),
+            (
+                "Stopped",
+                "{\"RunSSH\": false}",
+                &["down", "set --ssh=false"],
+            ),
+            ("NeedsLogin", "{\"RunSSH\": false}", &["logout"]),
+        ] {
+            assert_eq!(steps_after(state, Output::ok(""), prefs, ssh), want);
+        }
+    }
+
+    #[test]
+    fn windows_makes_the_folder_of_the_key_private_first() {
+        let mut t = host(Os::Windows);
+        t.env.insert("USERNAME".into(), "you".into());
+        t.ask.push(KEY);
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        let calls = t.runner.calls();
+        let icacls = calls.iter().find(|c| c[0] == "icacls").unwrap();
+        assert!(!icacls[1].ends_with("authkey"), "{icacls:?}");
+        assert_eq!(icacls[2..], ["/inheritance:r", "/grant:r", "you:(OI)(CI)F"]);
+
+        let mut t = host(Os::Windows);
+        t.runner
+            .answer("icacls", &[], Output::fail(5, "Access is denied."));
+        t.ask.push(KEY);
+        assert_eq!(odd(&mut t, &[]), Exit::Failed);
+        assert!(!t.runner.calls().iter().any(|c| c.contains(&"up".into())));
+        let left = std::fs::read_dir(t.state_dir()).unwrap();
+        let mut names = left.map(|f| f.unwrap().file_name().into_string().unwrap());
+        assert!(!names.any(|n| n.starts_with("key-")));
+    }
+
+    #[test]
+    fn a_run_deletes_the_key_folders_of_older_runs() {
+        let mut t = host(Os::Linux);
+        let old = t.state_dir().join("key-1");
+        let other = t.state_dir().join("keys.json");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("authkey"), KEY).unwrap();
+        std::fs::write(&other, "").unwrap();
+        t.ask.push("");
+        odd(&mut t, &["--dry-run"]);
+        assert!(old.exists());
+        t.ask.push("");
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        assert!(!old.exists() && other.exists());
+    }
+
+    #[test]
+    fn over_ssh_odd_warns_before_the_join() {
+        for connected in [true, false] {
+            let mut t = host(Os::Linux);
+            if connected {
+                t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
+            }
+            t.ask.push(KEY);
+            assert_eq!(odd(&mut t, &[]), Exit::Done);
+            assert_eq!(t.output().contains("Warning"), connected);
+        }
     }
 
     #[test]

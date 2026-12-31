@@ -54,6 +54,8 @@ pub trait Oddity: Sync {
         false
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> anyhow::Result<Exit>;
+    /// Runs before the first undo step, for a warning to the person.
+    fn before_undo(&self, _ctx: &mut Ctx<'_>) {}
     /// True when a run can wait for a long time before its first change. Then
     /// `run` calls [`crate::state::lock`] after the wait, and `odd` does not
     /// do it before `run`.
@@ -193,6 +195,7 @@ fn run_undo(oddity: &dyn Oddity, args: &[String], ctx: &mut Ctx<'_>) -> Exit {
     {
         return needs_admin(name, args, ctx);
     }
+    oddity.before_undo(ctx);
     let mut call = |action: &str, arg: &str, ctx: &mut Ctx<'_>| oddity.undo_call(action, arg, ctx);
     let keep = |step: &Undo, skipped: &[Undo]| oddity.keep_step(step, skipped);
     let report = match crate::state::undo_with(ctx, name, &mut call, &keep) {

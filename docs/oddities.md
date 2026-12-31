@@ -47,13 +47,15 @@ part. `--out`, `--in` and `--tailscale` select the parts with no question.
 
 | Step | What it changes | When it skips the step |
 | :-- | :-- | :-- |
-| 1 | Makes `~/.ssh`, and sets it to `700` on macOS and Linux | Never. The step is safe to do again. |
+| 1 | Makes `~/.ssh`, and sets it to `700` on macOS and Linux. With `--key`, it makes the directory of the key if it is missing, and keeps the mode of one that is there. | Never. The step is safe to do again. |
 | 2 | Makes an ed25519 key with `ssh-keygen`. `ssh-keygen` asks for the passphrase itself, so `odd` never sees it. `--no-passphrase` makes a key with none. | The key exists. `odd` keeps it. |
 | 3 | Adds a block for `github.com` to `~/.ssh/config`, with `UseKeychain yes` on macOS | The block is there. |
 | 4 | Gives the key to the agent: the keychain on macOS, the agent of `SSH_AUTH_SOCK` on Linux, the `ssh-agent` service on Windows. As an administrator on Windows, it sets the service to start with Windows. | No agent runs on Linux, or the service is off on Windows and `odd` is not an administrator. `odd` says how to fix it. |
-| 5 | Windows only: sets `core.sshCommand` of Git to the ssh of Windows, because the ssh of Git for Windows does not use the agent of Windows | Git is not installed, or you set `core.sshCommand` already. |
+| 5 | Windows only: sets `core.sshCommand` of Git to the ssh of Windows, because the ssh of Git for Windows does not use the agent of Windows | Git is not installed, you set `core.sshCommand` already, or the only ssh is the one of Git. |
 | 6 | Sends the public key to GitHub with `gh ssh-key add` | `gh` has no signed-in account. `odd` prints the key and the link. |
 | 7 | Tests the key with `ssh -T git@github.com` | `--dry-run` |
+
+When step 4 or 5 fails, `odd` says why, does the other steps, and exits 1.
 
 Under `sudo`, the out part stops before a change, because the key would
 belong to root.
@@ -65,14 +67,20 @@ deleted key cannot come back.
 
 This part needs an administrator.
 
+First `odd` asks for a GitHub user, or takes `--github-user`, and reads
+`https://github.com/<user>.keys`. When it cannot read the keys, or cannot read
+the file of keys on this computer, the in part changes nothing, and `odd`
+exits 1. Then it turns on the server:
+
 | Host | What it changes |
 | :-- | :-- |
 | macOS | Turns on Remote Login with `systemsetup`. macOS can ask for Full Disk Access for this. Then `odd` gives the steps in System Settings. |
 | Linux | Installs the SSH server with the package manager of the distribution, if neither the `ssh` nor the `sshd` unit exists, and starts it with `systemctl enable --now` |
-| Windows | Adds the OpenSSH server feature if Windows does not have it, starts the `sshd` service and sets it to start with Windows, and adds the firewall rule `OpenSSH-Server-In-TCP` for port 22 |
+| Windows | Adds the OpenSSH server feature if Windows does not have it, starts the `sshd` service and sets it to start with Windows, and adds the firewall rule `OpenSSH-Server-In-TCP` for port 22 when no rule of OpenSSH is on |
 
-Then `odd` asks for a GitHub user, or takes `--github-user`, reads
-`https://github.com/<user>.keys`, and adds each key that is not there. On
+Then `odd` adds each key that is not there. On macOS and Linux, it sets
+`~/.ssh` to `700` and `authorized_keys` to `600`, because the server refuses
+the keys with other modes. On
 Windows, the SSH server reads the keys of a member of Administrators from
 `C:\ProgramData\ssh\administrators_authorized_keys`. `odd` writes that file,
 and gives it to Administrators and SYSTEM only, by their SIDs, so it works on
@@ -81,15 +89,19 @@ Windows in each language.
 **Keys only.** Then `odd` turns off password login:
 
 1. It does so only when at least one key can log in. Otherwise passwords stay
-   on, and `odd` says why.
+   on, and `odd` says why. A line in `authorized_keys` that runs one command,
+   that has a last date, or that is for a certificate does not count. Keys for
+   root only do not count, because each other account then needs its password.
 2. It writes `PasswordAuthentication no` and
    `ChallengeResponseAuthentication no` to
-   `/etc/ssh/sshd_config.d/50-odd.conf` when the main config includes that
-   directory. Otherwise it adds them in a block before the first `Match`
-   line of `sshd_config`, because a line after `Match` applies only to that
-   match.
+   `/etc/ssh/sshd_config.d/00-odd.conf` when the main config includes that
+   directory before each line about passwords and before each `Match` line.
+   Otherwise it adds them in a block at the top of `sshd_config`. The server
+   keeps the first value that it reads.
 3. It checks the config with `sshd -t`. A new server can have no host keys, so
-   `odd` then makes them with `ssh-keygen -A`, and checks again. If the check
+   `odd` then makes them with `ssh-keygen -A`, and checks again. With
+   `sshd -T`, it makes sure that passwords are off, that the server takes
+   keys, and that it reads them from the file that `odd` wrote. If a check
    fails, it puts back the old config, and restarts nothing. The Tailscale
    part still runs, and `odd` exits 1.
 4. It restarts the server, and asks you to test a key login from a second
@@ -97,9 +109,11 @@ Windows in each language.
 
 `--keep-passwords` skips the keys-only step.
 
-Undo turns off the server and the firewall rule that `odd` turned on, removes
-the keys that `odd` added, and turns password login back on. The SSH server
-program stays on the disk.
+Undo puts back the config and restarts a server that runs, so it takes
+passwords again. Then it removes the keys that `odd` added. When the config or
+the restart fails, the keys stay. Undo also turns off the server and the
+firewall rule that `odd` turned on. A server that started with the computer
+before still does so. The SSH server program stays on the disk.
 
 ### Tailscale: reach this computer from anywhere
 
@@ -110,7 +124,7 @@ This part needs an administrator.
    and `winget` on Windows. On macOS, allow the VPN configuration of Tailscale
    when macOS asks.
    On a Linux that the install script does not know, such as the SystemRescue
-   live system, and when the script fails, `odd` downloads the static
+   live system, and when the script fails or does not come, `odd` downloads the static
    binaries of `pkgs.tailscale.com`. It unpacks them into its state
    directory, `~/.local/state/odd/tailscale`.
 2. On Linux, it makes sure that `tailscaled` runs. It starts the systemd unit
@@ -122,15 +136,24 @@ This part needs an administrator.
    <https://login.tailscale.com/admin/settings/keys>. An ephemeral computer
    leaves the tailnet soon after it goes offline.
 4. It writes the key to a file that only you can read, runs
-   `tailscale up --auth-key=file:<path>`, and deletes the file at once. The
-   key never goes on a command line, where the list of processes shows it.
+   `tailscale up --auth-key=file:<path>`, and deletes the file at once, also
+   after Ctrl+C. The key never goes on a command line, where the list of
+   processes shows it.
 5. It prints the tailnet name and address of the computer, and the command
    to connect: `ssh <user>@<name>`.
 
 `--tailscale-ssh` lets Tailscale SSH serve the connections, on macOS and
 Linux. Tailscale SSH has no server on Windows.
 
-Undo runs `tailscale logout`.
+Undo gives back the state that was there. It runs `tailscale logout` when the
+computer had no login, `tailscale down` when Tailscale was stopped, and
+nothing when the computer was on a tailnet. It turns off Tailscale SSH when
+`odd` turned it on.
+
+### When you are connected with SSH
+
+`odd` prints a warning before a step that can end your connection: keys-only
+login, the Tailscale part, and undo of these. It does not wait for an answer.
 
 ## odd git
 

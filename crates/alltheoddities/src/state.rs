@@ -189,7 +189,28 @@ fn upgrade(old: Vec<Undo>, oddity: &str) -> Vec<Undo> {
             _ => new.push(step.clone()),
         }
     }
+    // Those versions put back the config of the SSH server, and the server did
+    // not read it. The step comes before the config, so undo runs it after.
+    if oddity == "ssh"
+        && !new.contains(&reload_ssh())
+        && let Some(at) = new.iter().position(|s| {
+            matches!(s, Undo::RestoreFile { path, .. } if path.to_string_lossy().contains("sshd_config"))
+        })
+    {
+        new.insert(at, reload_ssh());
+    }
     new
+}
+
+/// The action of [`reload_ssh`].
+pub(crate) const RELOAD: &str = "reload";
+
+/// The step that makes the SSH server read its config again.
+pub(crate) fn reload_ssh() -> Undo {
+    Undo::Call {
+        action: RELOAD.into(),
+        arg: "the config of the SSH server".into(),
+    }
 }
 
 /// True when the steps remove the block `name` from the file already.
@@ -283,6 +304,14 @@ pub fn record(ctx: &mut Ctx<'_>, oddity: &str, step: Undo) -> Result<()> {
         return save(ctx, &path, &file);
     }
     file.steps.push(step);
+    save(ctx, &path, &file)
+}
+
+/// Takes a step out of the record, after a change that did not happen.
+pub fn forget(ctx: &mut Ctx<'_>, oddity: &str, step: &Undo) -> Result<()> {
+    let path = path_of(ctx, oddity);
+    let mut file = load(&path, oddity)?;
+    file.steps.retain(|s| s != step);
     save(ctx, &path, &file)
 }
 

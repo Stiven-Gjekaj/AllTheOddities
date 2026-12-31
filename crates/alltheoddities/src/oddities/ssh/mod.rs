@@ -4,6 +4,7 @@
 //! in (let other computers connect to this one), and Tailscale (reach this
 //! computer from anywhere). With no part flag, `odd ssh` asks about each.
 
+pub mod interrupt;
 pub mod keys;
 pub mod keys_only;
 pub mod out;
@@ -12,14 +13,14 @@ pub mod tailscale;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
 use crate::oddity::Oddity;
-use crate::state::Undo;
+use crate::state::{self, Undo};
 
 pub const NAME: &str = "ssh";
 
@@ -101,6 +102,47 @@ pub fn key_path(m: &ArgMatches, ctx: &Ctx<'_>) -> PathBuf {
         .unwrap_or_else(|| ctx.home.join(".ssh").join("id_ed25519"))
 }
 
+/// Does the in part. Gives false when a step for the keys failed.
+fn inbound(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<bool> {
+    let user = match m.get_one::<String>("github-user") {
+        Some(u) => Some(u.clone()),
+        None => ctx
+            .ask
+            .text("Which GitHub user may log in with their public keys?", None),
+    };
+    // The keys come before the server. With a wrong name, a new server would
+    // take passwords and have no key.
+    let new = match &user {
+        Some(user) => match keys::fetch(ctx, user) {
+            Ok(new) => new,
+            Err(e) => {
+                ctx.say(&format!("odd {NAME}: {e:#}"));
+                ctx.say("The in part changed nothing.");
+                return Ok(false);
+            }
+        },
+        None => {
+            ctx.say("No GitHub user: odd adds no key.");
+            Vec::new()
+        }
+    };
+    server::enable(ctx)?;
+    let count = match &user {
+        Some(user) => keys::add(ctx, user, &new).map_err(|e| format!("{e:#}")),
+        None => keys::present(ctx).map_err(|e| format!("{e:#}")),
+    };
+    let mut good = count.is_ok();
+    if !m.get_flag("keep-passwords") {
+        if let Err(e) = keys_only::apply(ctx, count) {
+            ctx.say(&format!("odd {NAME}: {e:#}"));
+            good = false;
+        }
+    } else if let Err(why) = count {
+        ctx.say(&format!("odd {NAME}: {why}"));
+    }
+    Ok(good)
+}
+
 impl Oddity for Ssh {
     fn name(&self) -> &'static str {
         NAME
@@ -148,8 +190,30 @@ impl Oddity for Ssh {
     }
     fn keep_step(&self, step: &Undo, skipped: &[Undo]) -> Option<String> {
         let changes = |step: &Undo, name: &str| matches!(step, Undo::RestoreFile { path, .. } if path.to_string_lossy().contains(name));
-        (changes(step, "authorized_keys") && skipped.iter().any(|s| changes(s, "sshd_config")))
+        let reload = state::reload_ssh();
+        let config = skipped.iter().any(|s| changes(s, "sshd_config"));
+        if *step == reload {
+            return config.then(|| "the config of the SSH server is not back yet".to_owned());
+        }
+        (changes(step, "authorized_keys") && (config || skipped.contains(&reload)))
             .then(|| "the SSH server takes no password yet, so odd keeps the keys".to_owned())
+    }
+    fn before_undo(&self, ctx: &mut Ctx<'_>) {
+        // The out part changes the connections from this computer only.
+        let of_out = |step: &Undo| match step {
+            Undo::RemoveBlock { .. } => true,
+            Undo::SetValue { program, .. } => program == "git",
+            _ => false,
+        };
+        if state::steps(ctx, NAME).is_ok_and(|steps| !steps.iter().all(of_out)) {
+            crate::session::warn(ctx, "undo of the SSH server or of Tailscale");
+        }
+    }
+    fn undo_call(&self, action: &str, _arg: &str, ctx: &mut Ctx<'_>) -> Result<()> {
+        match action {
+            state::RELOAD => server::reload(ctx),
+            _ => bail!("odd {NAME} has no undo step named {action}"),
+        }
     }
     fn run(&self, m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<Exit> {
         let parts = match Parts::from_flags(m) {
@@ -177,33 +241,17 @@ impl Oddity for Ssh {
             say_again(m, parts, ctx);
             return Ok(Exit::NeedsAdmin);
         }
+        if !ctx.dry_run {
+            tailscale::delete_old_keys(ctx);
+        }
         let mut exit = Exit::Done;
         if parts.out {
             exit = out::run(m, ctx)?;
         }
-        if parts.inbound {
-            server::enable(ctx)?;
-            let user = match m.get_one::<String>("github-user") {
-                Some(u) => Some(u.clone()),
-                None => ctx
-                    .ask
-                    .text("Which GitHub user may log in with their public keys?", None),
-            };
-            let count = match user {
-                Some(user) => keys::add_from_github(ctx, &user).map_err(|e| format!("{e:#}")),
-                None => {
-                    ctx.say("No GitHub user: odd adds no key.");
-                    Ok(keys::count(ctx))
-                }
-            };
-            if !m.get_flag("keep-passwords") {
-                // Passwords stay on after a failure, and the server works. So
-                // the Tailscale part still runs, and the exit code is 1.
-                if let Err(e) = keys_only::apply(ctx, count) {
-                    ctx.say(&format!("odd {NAME}: {e:#}"));
-                    exit = Exit::Failed;
-                }
-            }
+        // Passwords stay on after a failure. So the Tailscale part still runs,
+        // and the exit code is 1.
+        if parts.inbound && !inbound(m, ctx)? {
+            exit = Exit::Failed;
         }
         if parts.tailscale {
             tailscale::join(m, ctx)?;
@@ -232,7 +280,189 @@ mod tests {
         t.runner.answer("chmod", &[], Output::ok(""));
         t.http
             .page("https://github.com/you.keys", "ssh-ed25519 AAAA1\n");
+        make_home(&t);
         t
+    }
+
+    /// Makes a home directory with the mode 755. The mode of a new one depends
+    /// on the settings of the person who runs the tests.
+    fn make_home(t: &TestCtx) {
+        std::fs::create_dir_all(t.home()).unwrap();
+        set_mode(&t.home(), 0o755);
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let _ = (path, mode);
+    }
+
+    fn ran(t: &TestCtx, call: &[&str]) -> bool {
+        t.runner.calls().iter().any(|c| c == call)
+    }
+
+    fn put(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// As `linux_server_on`, with a config that includes the drop-in
+    /// directory, and an `sshd` that finds no fault in it.
+    fn ssh_host() -> TestCtx {
+        let t = linux_server_on();
+        let sshd = crate::oddities::ssh::keys_only::SSHD_UNIX;
+        t.runner.answer(sshd, &["-t"], Output::ok(""));
+        t.runner
+            .answer(sshd, &["-T"], Output::ok("passwordauthentication no\n"));
+        put(
+            &t.sys("/etc/ssh/sshd_config"),
+            b"Include /etc/ssh/sshd_config.d/*.conf\n",
+        );
+        t
+    }
+
+    fn passwords_off(t: &TestCtx) -> bool {
+        t.sys("/etc/ssh/sshd_config.d/00-odd.conf").exists()
+    }
+
+    #[test]
+    fn over_ssh_odd_warns_before_a_step_that_can_end_the_connection() {
+        let warned = |t: &TestCtx| t.output().contains("you are connected with SSH");
+        for connected in [true, false] {
+            let mut t = ssh_host();
+            if connected {
+                t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
+            }
+            odd(&mut t, &["--in", "--github-user", "you", "--dry-run"]);
+            assert_eq!(warned(&t), connected, "{}", t.output());
+
+            let from = t.output().len();
+            odd(&mut t, &["--in", "--github-user", "you"]);
+            let run = t.output()[from..].to_owned();
+            assert_eq!(run.contains("connected with SSH"), connected, "{run}");
+            assert!(passwords_off(&t));
+
+            let from = t.output().len();
+            odd(&mut t, &["--undo"]);
+            let undo = t.output()[from..].to_owned();
+            assert_eq!(undo.contains("connected with SSH"), connected, "{undo}");
+        }
+    }
+
+    #[test]
+    fn undo_of_the_out_part_gives_no_warning() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.env.insert("SSH_CONNECTION".into(), "a 1 b 22".into());
+        let config = t.home().join(".ssh/config");
+        crate::state::upsert_block(&mut t.ctx(), "ssh", &config, "github", "x", &|_: &str| {
+            false
+        })
+        .unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert!(!t.output().contains("Warning"), "{}", t.output());
+    }
+
+    #[test]
+    fn keys_that_are_not_utf8_stay() {
+        let mut t = ssh_host();
+        let path = t.home().join(".ssh/authorized_keys");
+        let old = b"ssh-ed25519 AAAA9 Andr\xe9\n";
+        put(&path, old);
+        odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert!(!passwords_off(&t));
+        assert!(t.output().contains("not UTF-8"), "{}", t.output());
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_stays() {
+        let old = b"# Andr\xe9\nPasswordAuthentication yes\n";
+        for path in ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-odd.conf"] {
+            let mut t = ssh_host();
+            put(&t.sys(path), old);
+            let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+            assert_eq!(exit, Exit::Failed, "{path}");
+            assert_eq!(std::fs::read(t.sys(path)).unwrap(), old);
+            assert!(t.output().contains("not UTF-8"), "{}", t.output());
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_key_keeps_passwords_on() {
+        for text in [
+            "  # old key, removed\n",
+            "this is not a key\n",
+            "ssh-ed25519\n",
+            "ssh-ed25519 # the key is gone\n",
+            "command=\"backup now\" ssh-ed25519 AAAA1\n",
+        ] {
+            let mut t = ssh_host();
+            put(&t.home().join(".ssh/authorized_keys"), text.as_bytes());
+            t.ask.push("");
+            odd(&mut t, &["--in"]);
+            assert!(!passwords_off(&t), "{text:?}: {}", t.output());
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_keys_exits_1_and_starts_no_server() {
+        for args in [&["--keep-passwords"][..], &[]] {
+            let mut t = ssh_host();
+            let all = [&["--in", "--github-user", "nobody"], args].concat();
+            assert_eq!(odd(&mut t, &all), Exit::Failed);
+            assert!(t.output().contains("nobody"), "{}", t.output());
+            assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
+            assert!(!passwords_off(&t));
+        }
+    }
+
+    #[test]
+    fn keys_that_odd_cannot_change_start_no_server() {
+        let mut t = ssh_host();
+        put(&t.home().join(".ssh/authorized_keys"), b"\xe9\n");
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Failed);
+        assert!(t.runner.calls().is_empty(), "{:?}", t.runner.calls());
+    }
+
+    #[test]
+    fn a_key_that_was_there_gets_the_mode_that_the_server_wants() {
+        for user in ["you", ""] {
+            let mut t = ssh_host();
+            let path = t.home().join(".ssh/authorized_keys");
+            put(&path, b"ssh-ed25519 AAAA1\n");
+            t.ask.push(user);
+            assert_eq!(odd(&mut t, &["--in"]), Exit::Done);
+            let (dir, file) = (path.parent().unwrap(), path.to_string_lossy());
+            assert!(ran(&t, &["chmod", "600", &file]), "{user:?}");
+            assert!(ran(&t, &["chmod", "700", &dir.to_string_lossy()]));
+            assert!(passwords_off(&t));
+        }
+    }
+
+    #[test]
+    fn a_failed_change_of_the_mode_keeps_passwords_on() {
+        let mut t = ssh_host();
+        t.runner
+            .answer("chmod", &["600"], Output::fail(1, "Read-only file system"));
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Failed);
+        assert!(!passwords_off(&t));
+        assert!(t.output().contains("Read-only"), "{}", t.output());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_others_can_change_keeps_passwords_on() {
+        let mut t = ssh_host();
+        set_mode(&t.home(), 0o775);
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Failed);
+        assert!(!passwords_off(&t));
+        assert!(t.output().contains("chmod go-w"), "{}", t.output());
     }
 
     #[test]
@@ -257,10 +487,13 @@ mod tests {
     fn a_second_run_records_no_step_twice() {
         let mut t = TestCtx::new(Os::Linux);
         t.distro = Some("ubuntu".into());
+        make_home(&t);
         t.runner
             .answer("systemctl", &["cat", "ssh"], Output::ok("[Unit]\n"));
         t.runner
             .answer("systemctl", &["is-active"], Output::fail(3, "inactive"));
+        t.runner
+            .answer("systemctl", &["is-enabled"], Output::fail(1, "disabled"));
         t.runner.answer("systemctl", &["enable"], Output::ok(""));
         t.runner.answer("systemctl", &["restart"], Output::ok(""));
         for p in [
@@ -340,6 +573,84 @@ mod tests {
         std::fs::write(&drop_in, "odd").unwrap();
         assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
         assert!(!keys.exists() && !drop_in.exists());
+    }
+
+    /// Makes the server take keys only, and gives the file of the keys.
+    fn keys_only_host() -> (TestCtx, std::path::PathBuf) {
+        let mut t = ssh_host();
+        let exit = odd(&mut t, &["--in", "--github-user", "you"]);
+        assert_eq!(exit, Exit::Done, "{}", t.output());
+        let keys = t.home().join(".ssh/authorized_keys");
+        assert!(passwords_off(&t) && keys.exists());
+        t.out.clear();
+        (t, keys)
+    }
+
+    fn restarts(t: &TestCtx) -> usize {
+        let calls = t.runner.calls();
+        calls.iter().filter(|c| c[1] == "restart").count()
+    }
+
+    #[test]
+    fn undo_restarts_the_server_before_the_keys_go() {
+        let (mut t, keys) = keys_only_host();
+        let before = restarts(&t);
+        t.runner
+            .answer_once("systemctl", &["restart"], Output::fail(1, "no bus"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(restarts(&t), before + 1);
+        assert!(!passwords_off(&t));
+        assert!(keys.exists(), "the server still takes no password");
+
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before + 2);
+        assert!(!keys.exists());
+    }
+
+    #[test]
+    fn undo_keeps_the_restart_while_the_config_stays() {
+        let (mut t, keys) = keys_only_host();
+        let drop_in = t.sys("/etc/ssh/sshd_config.d/00-odd.conf");
+        let text = std::fs::read(&drop_in).unwrap();
+        std::fs::write(&drop_in, "more").unwrap();
+        let before = restarts(&t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert_eq!(restarts(&t), before);
+        std::fs::write(&drop_in, text).unwrap();
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before + 1);
+        assert!(!keys.exists() && !drop_in.exists());
+    }
+
+    #[test]
+    fn undo_does_not_start_a_server_that_is_off() {
+        let (mut t, keys) = keys_only_host();
+        t.runner
+            .answer("systemctl", &["is-active"], Output::fail(3, "inactive"));
+        let before = restarts(&t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before);
+        assert!(!keys.exists());
+    }
+
+    #[test]
+    fn undo_of_an_old_record_restarts_the_server_too() {
+        let (mut t, keys) = keys_only_host();
+        // The record of version 2026.12.1 has no step for the server.
+        let path = t.state_dir().join("ssh.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&text).unwrap();
+        record["steps"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["kind"] == "restore-file");
+        record.as_object_mut().unwrap().remove("admin");
+        assert_eq!(record["steps"].as_array().unwrap().len(), 2);
+        std::fs::write(&path, record.to_string()).unwrap();
+        let before = restarts(&t);
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Done);
+        assert_eq!(restarts(&t), before + 1);
+        assert!(!keys.exists() && !passwords_off(&t) && !path.exists());
     }
 
     #[test]

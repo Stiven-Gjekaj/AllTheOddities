@@ -14,6 +14,10 @@ use super::NAME;
 pub const CAPABILITY_STATE: &str = "(Get-WindowsCapability -Online -Name 'OpenSSH.Server*').State";
 const CAPABILITY_ADD: &str = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0";
 const FIREWALL_RULE: &str = "OpenSSH-Server-In-TCP";
+/// The PowerShell line that counts the rules that let SSH in. `netsh` compares
+/// the display name only, so it does not find the rule that OpenSSH adds.
+const FIREWALL_RULES: &str = "@(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow \
+| Where-Object { $_.Name -like 'OpenSSH-Server-In-TCP*' -or $_.DisplayName -like 'OpenSSH*Server*' }).Count";
 
 /// The config file of the SSH server.
 pub fn config_path(ctx: &Ctx<'_>) -> PathBuf {
@@ -23,7 +27,7 @@ pub fn config_path(ctx: &Ctx<'_>) -> PathBuf {
     }
 }
 
-fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
+pub(super) fn run_ok(ctx: &mut Ctx<'_>, program: &str, args: &[&str]) -> Result<()> {
     let out = ctx.change(program, args)?;
     if !out.success() {
         bail!("{program} {} failed: {}", args.join(" "), out.reason());
@@ -70,7 +74,7 @@ fn macos(ctx: &mut Ctx<'_>) -> Result<()> {
     if !out.success() {
         bail!("systemsetup failed: {}", out.reason());
     }
-    ctx.say("Remote Login is on.");
+    ctx.done("Remote Login is on.");
     Ok(())
 }
 
@@ -125,9 +129,16 @@ fn linux(ctx: &mut Ctx<'_>) -> Result<()> {
         ctx.say(&format!("The SSH server ({unit}) runs already."));
         return Ok(());
     }
-    undo_run(ctx, "systemctl", &["disable", "--now", unit])?;
+    let at_boot = ctx
+        .query("systemctl", &["is-enabled", unit])
+        .is_ok_and(|o| o.success());
+    if at_boot {
+        undo_run(ctx, "systemctl", &["stop", unit])?;
+    } else {
+        undo_run(ctx, "systemctl", &["disable", "--now", unit])?;
+    }
     run_ok(ctx, "systemctl", &["enable", "--now", unit])?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "The SSH server ({unit}) runs, and starts with the computer."
     ));
     Ok(())
@@ -142,6 +153,21 @@ fn service_binary(qc: &str) -> Option<&str> {
         .filter(|path| !path.is_empty())
 }
 
+/// The number of `START_TYPE` in the text of `sc qc`: 2 starts with Windows, 3
+/// starts by hand, and 4 is off.
+fn start_type(qc: &str) -> Option<char> {
+    let line = qc
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("START_TYPE"))?;
+    line.split_once(':')?.1.trim().chars().next()
+}
+
+/// The program of the sshd service of Windows, if the service is there.
+pub fn service_program(ctx: &Ctx<'_>) -> Option<String> {
+    let qc = ctx.query("sc", &["qc", "sshd"]).ok()?;
+    service_binary(&qc.stdout).map(str::to_owned)
+}
+
 /// Adds the OpenSSH server of Windows. When Windows cannot add it, as on a
 /// Windows where the feature was removed, winget installs Win32-OpenSSH.
 fn windows_install(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -149,7 +175,7 @@ fn windows_install(ctx: &mut Ctx<'_>) -> Result<()> {
     if state.stdout.contains("Installed") {
         return Ok(());
     }
-    ctx.say("Windows adds the OpenSSH server. This can take a few minutes.");
+    ctx.done("Windows adds the OpenSSH server. This can take a few minutes.");
     let args = ["-NoProfile", "-Command", CAPABILITY_ADD];
     let out = ctx.change("powershell", &args)?;
     if out.success() {
@@ -192,8 +218,7 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
         .query("sc", &["query", "sshd"])
         .is_ok_and(|o| o.success());
     if has_service {
-        let qc = ctx.query("sc", &["qc", "sshd"]).ok();
-        match qc.as_ref().and_then(|o| service_binary(&o.stdout)) {
+        match service_program(ctx) {
             Some(binary) => ctx.say(&format!("The SSH server is there already: {binary}.")),
             None => ctx.say("The SSH server (the sshd service) is there already."),
         }
@@ -206,18 +231,31 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
     if running {
         ctx.say("The SSH server runs already.");
     } else {
-        // Undo runs newest first: it stops the service, then sets it back to
-        // start by hand, as Windows installs it.
-        undo_run(ctx, "sc", &["config", "sshd", "start=", "demand"])?;
+        // Undo runs newest first: it stops the service, then sets back how it
+        // starts. Windows installs it to start by hand.
+        let qc = ctx.query("sc", &["qc", "sshd"]);
+        let before = match qc.as_ref().ok().and_then(|o| start_type(&o.stdout)) {
+            Some('2') => None,
+            Some('4') => Some("disabled"),
+            _ => Some("demand"),
+        };
+        if let Some(before) = before {
+            undo_run(ctx, "sc", &["config", "sshd", "start=", before])?;
+        }
         undo_run(ctx, "sc", &["stop", "sshd"])?;
-        run_ok(ctx, "sc", &["config", "sshd", "start=", "auto"])?;
+        if before.is_some() {
+            run_ok(ctx, "sc", &["config", "sshd", "start=", "auto"])?;
+        }
         run_ok(ctx, "sc", &["start", "sshd"])?;
-        ctx.say("The SSH server runs, and starts with Windows.");
+        ctx.done("The SSH server runs, and starts with Windows.");
     }
     let rule = format!("name={FIREWALL_RULE}");
     let has_rule = ctx
         .query("netsh", &["advfirewall", "firewall", "show", "rule", &rule])
-        .is_ok_and(|o| o.success());
+        .is_ok_and(|o| o.success())
+        || ctx
+            .query("powershell", &["-NoProfile", "-Command", FIREWALL_RULES])
+            .is_ok_and(|o| o.stdout.trim().parse().is_ok_and(|n: u32| n > 0));
     if !has_rule {
         undo_run(
             ctx,
@@ -239,9 +277,27 @@ fn windows(ctx: &mut Ctx<'_>) -> Result<()> {
                 "localport=22",
             ],
         )?;
-        ctx.say("The firewall lets SSH in on port 22.");
+        ctx.done("The firewall lets SSH in on port 22.");
     }
     Ok(())
+}
+
+/// Makes the SSH server read its config again in undo. A server that is off
+/// stays off, and reads the config when it starts. macOS starts a server for
+/// each connection, so there each new one reads the config.
+pub fn reload(ctx: &mut Ctx<'_>) -> Result<()> {
+    let runs = match ctx.host.os {
+        Os::MacOs => false,
+        Os::Linux => {
+            let unit = unit(ctx).unwrap_or("sshd");
+            ctx.query("systemctl", &["is-active", unit])?.success()
+        }
+        Os::Windows => ctx
+            .query("sc", &["query", "sshd"])?
+            .stdout
+            .contains("RUNNING"),
+    };
+    if runs { restart(ctx) } else { Ok(()) }
 }
 
 /// Restarts the SSH server, so it reads its config again.
@@ -331,6 +387,8 @@ mod tests {
         );
         t.runner
             .answer("systemctl", &["is-active"], Output::fail(3, "inactive"));
+        t.runner
+            .answer("systemctl", &["is-enabled"], Output::fail(1, "disabled"));
         t.runner.answer("systemctl", &["enable"], Output::ok(""));
         for p in ["apt-get", "dnf", "pacman", "zypper"] {
             t.runner.answer(p, &[], Output::ok(""));
@@ -374,6 +432,51 @@ mod tests {
         enable(&mut t.ctx()).unwrap();
         assert!(ran(&t, &["systemctl", "enable", "--now", "sshd"]));
         assert!(!ran(&t, &["dnf"]), "the server is there, so no install");
+    }
+
+    #[test]
+    fn linux_undo_keeps_a_start_at_boot_that_was_on() {
+        for (enabled, want) in [
+            (Output::ok("enabled\n"), &["stop", "ssh"][..]),
+            (Output::fail(1, "disabled"), &["disable", "--now", "ssh"]),
+        ] {
+            let mut t = linux("ubuntu");
+            t.runner
+                .answer("systemctl", &["cat", "ssh"], Output::ok("[Unit]\n"));
+            t.runner.answer("systemctl", &["is-enabled"], enabled);
+            enable(&mut t.ctx()).unwrap();
+            assert_eq!(undo_steps(&mut t), [undo_of("systemctl", want)]);
+        }
+    }
+
+    fn undo_of(program: &str, args: &[&str]) -> Undo {
+        Undo::Run {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn windows_undo_gives_back_the_start_type() {
+        for (kind, want) in [
+            ("2   AUTO_START", None),
+            ("2   AUTO_START  (DELAYED)", None),
+            ("3   DEMAND_START", Some("demand")),
+            ("4   DISABLED", Some("disabled")),
+        ] {
+            let mut t = windows();
+            let qc = format!("        START_TYPE         : {kind}\r\n");
+            t.runner.answer("sc", &["qc", "sshd"], Output::ok(&qc));
+            enable(&mut t.ctx()).unwrap();
+            let config = ran(&t, &["sc", "config"]);
+            assert_eq!(config, want.is_some(), "{kind}");
+            let steps = undo_steps(&mut t);
+            assert!(steps.contains(&undo_of("sc", &["stop", "sshd"])));
+            for start in ["demand", "disabled", "auto"] {
+                let step = undo_of("sc", &["config", "sshd", "start=", start]);
+                assert_eq!(steps.contains(&step), want == Some(start), "{kind}");
+            }
+        }
     }
 
     #[test]
@@ -439,6 +542,37 @@ mod tests {
         );
         enable(&mut t.ctx()).unwrap();
         assert!(!ran(&t, &["netsh", "advfirewall", "firewall", "add"]));
+    }
+
+    #[test]
+    fn windows_keeps_the_firewall_rule_of_openssh() {
+        for (count, adds) in [("1\r\n", false), ("0\r\n", true), ("", true)] {
+            let mut t = windows();
+            t.runner.answer(
+                "powershell",
+                &["-NoProfile", "-Command", FIREWALL_RULES],
+                Output::ok(count),
+            );
+            enable(&mut t.ctx()).unwrap();
+            let added = ran(&t, &["netsh", "advfirewall", "firewall", "add"]);
+            assert_eq!(added, adds, "{count:?}");
+        }
+    }
+
+    #[test]
+    fn a_dry_run_does_not_say_that_the_server_runs() {
+        let mac = TestCtx::new(Os::MacOs);
+        mac.runner
+            .answer("systemsetup", &[], Output::ok("Remote Login: Off\n"));
+        for mut t in [mac, linux("ubuntu"), windows()] {
+            t.dry_run = true;
+            enable(&mut t.ctx()).unwrap();
+            let out = t.output();
+            assert!(out.contains("would run:"), "{out}");
+            for claim in ["is on.", "runs, and", "lets SSH in"] {
+                assert!(!out.contains(claim), "{out}");
+            }
+        }
     }
 
     #[test]

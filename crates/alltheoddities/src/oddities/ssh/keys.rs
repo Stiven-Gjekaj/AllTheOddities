@@ -20,31 +20,101 @@ pub fn authorized_keys_path(ctx: &Ctx<'_>) -> PathBuf {
     }
 }
 
-/// The number of keys in the file of the keys that may log in.
-pub fn count(ctx: &Ctx<'_>) -> usize {
-    std::fs::read_to_string(authorized_keys_path(ctx))
-        .map(|t| {
-            t.lines()
-                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-                .count()
+/// The types of key that an SSH server of today takes.
+const TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// True when a text is a public key: its type, its data in base64, and
+/// perhaps a comment.
+fn is_key(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next().is_some_and(|word| TYPES.contains(&word))
+        && words.next().is_some_and(|data| {
+            // Each key starts with the length of its type, so with zeros.
+            data.starts_with("AAAA")
+                && data
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
         })
-        .unwrap_or(0)
 }
 
-/// Adds each public key of a GitHub user that the file does not have.
-/// Gives the number of keys in the file after the step.
-pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
+/// True when a line of the file lets a person log in. Options can stand before
+/// the key. A key that runs one command only, that signs other keys, or that
+/// ends at a time does not count: it does not replace a password.
+fn lets_log_in(line: &str) -> bool {
+    let line = line.trim();
+    if is_key(line) {
+        return true;
+    }
+    if line.starts_with('#') {
+        return false;
+    }
+    // The options end at the first space that is not in quotes.
+    let (mut quoted, mut escaped) = (false, false);
+    let end = line.find(|c: char| {
+        let in_text = escaped;
+        escaped = c == '\\' && !in_text;
+        quoted ^= c == '"' && !in_text;
+        c.is_whitespace() && !quoted
+    });
+    let Some((options, key)) = end.map(|at| line.split_at(at)) else {
+        return false;
+    };
+    let options = options.to_lowercase();
+    let limits = ["command=", "cert-authority", "expiry-time="];
+    is_key(key) && !limits.iter().any(|limit| options.contains(limit))
+}
+
+fn count_keys(text: &str) -> usize {
+    text.lines().filter(|line| lets_log_in(line)).count()
+}
+
+/// Makes sure that the server takes the keys that are in the file already.
+/// Gives the number of keys that let a person log in.
+pub fn present(ctx: &mut Ctx<'_>) -> Result<usize> {
+    let path = authorized_keys_path(ctx);
+    let count = std::fs::read(&path)
+        .map(|bytes| count_keys(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or(0);
+    if count > 0 {
+        protect(ctx, &path)?;
+    }
+    Ok(count)
+}
+
+/// Reads the public keys of a GitHub user. It gives an error also when `odd`
+/// cannot change the file of the keys, so a run stops before its first change.
+pub fn fetch(ctx: &Ctx<'_>, user: &str) -> Result<Vec<String>> {
     let url = format!("https://github.com/{user}.keys");
-    let keys = ctx
+    let page = ctx
         .http
         .get(&url)
         .with_context(|| format!("could not read the keys of {user}"))?;
+    let lines = page.lines().map(str::trim).filter(|k| is_key(k));
+    let keys: Vec<String> = lines.map(str::to_owned).collect();
+    if keys.is_empty() && !page.trim().is_empty() {
+        bail!("{url} did not give a public key");
+    }
+    state::read_text(&authorized_keys_path(ctx))?;
+    Ok(keys)
+}
+
+/// Adds each key of [`fetch`] that the file does not have. Gives the number of
+/// keys in the file after the step.
+pub fn add(ctx: &mut Ctx<'_>, user: &str, keys: &[String]) -> Result<usize> {
     let path = authorized_keys_path(ctx);
-    let before = std::fs::read_to_string(&path).ok();
+    let before = state::read_text(&path)?;
     let mut text = before.clone().unwrap_or_default();
     let has = |text: &str, key: &str| text.lines().any(|l| l.trim() == key);
     let mut added = 0;
-    for key in keys.lines().map(str::trim).filter(|k| !k.is_empty()) {
+    for key in keys {
         if !has(&text, key) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -54,15 +124,12 @@ pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
             added += 1;
         }
     }
-    let count = text
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .count();
+    let count = count_keys(&text);
     if added == 0 {
-        if count == 0 {
+        if keys.is_empty() {
             ctx.say(&format!("GitHub has no public key for {user}."));
         }
-        return Ok(count);
+        return present(ctx);
     }
     let step = Undo::RestoreFile {
         path: path.clone(),
@@ -75,9 +142,17 @@ pub fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
     }
     ctx.write_file(&path, &text)?;
     protect(ctx, &path)?;
-    ctx.say(&format!(
+    ctx.done(&format!(
         "{added} key(s) of {user} may log in. The file has {count} key(s)."
     ));
+    if ctx.host.os == Os::Windows && ctx.is_admin {
+        let name = ctx.env.get("USERNAME").cloned();
+        ctx.say(&format!(
+            "The keys are for administrators, such as {}. An account that is not an \
+             administrator needs its key in its own .ssh\\authorized_keys.",
+            name.unwrap_or_else(|| "you".into())
+        ));
+    }
     Ok(count)
 }
 
@@ -105,16 +180,36 @@ fn protect(ctx: &mut Ctx<'_>, path: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    ctx.change("chmod", &["600", &p])?;
-    if let Some(user) = ctx.env.get("SUDO_USER").cloned() {
-        let dir = path
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        ctx.change("chown", &[&user, &dir])?;
-        ctx.change("chown", &[&user, &p])?;
+    let dir = path.parent().unwrap_or(path).to_string_lossy().into_owned();
+    for (mode, path) in [("700", &dir), ("600", &p)] {
+        let out = ctx.change("chmod", &[mode, path])?;
+        if !out.success() {
+            bail!("chmod {mode} {path} failed: {}", out.reason());
+        }
+    }
+    if others_can_change(&ctx.home) {
+        let home = ctx.home.display();
+        bail!(
+            "other users can change {home}, so the SSH server refuses the keys in it. \
+             Run chmod go-w {home}, then run odd ssh --in again"
+        );
     }
     Ok(())
+}
+
+/// True when the mode of a folder lets another user write in it.
+fn others_can_change(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dir.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o022 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +219,11 @@ mod tests {
     use crate::run::Output;
     use crate::testing::TestCtx;
 
+    fn add_from_github(ctx: &mut Ctx<'_>, user: &str) -> Result<usize> {
+        let keys = fetch(ctx, user)?;
+        add(ctx, user, &keys)
+    }
+
     const KEYS: &str = "ssh-ed25519 AAAA1\nssh-ed25519 AAAA2\n";
 
     fn host(os: Os) -> TestCtx {
@@ -131,6 +231,13 @@ mod tests {
         t.http.page("https://github.com/you.keys", KEYS);
         t.runner.answer("chmod", &[], Output::ok(""));
         t.runner.answer("icacls", &[], Output::ok(""));
+        std::fs::create_dir_all(t.home()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(t.home(), mode).unwrap();
+        }
         t
     }
 
@@ -143,6 +250,42 @@ mod tests {
         add_from_github(&mut t.ctx(), "you").unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(text, "ssh-ed25519 AAAA1\nssh-ed25519 AAAA2\n");
+    }
+
+    #[test]
+    fn a_line_counts_only_when_it_lets_a_person_log_in() {
+        for line in [
+            "ssh-ed25519 AAAAC3+/= you@box",
+            "  ssh-rsa AAAAB3",
+            "sk-ssh-ed25519@openssh.com AAAAG",
+            "no-agent-forwarding,from=\"10.0.0.1, a b\" ssh-ed25519 AAAAC3 x",
+            "environment=\"A=\\\"b c\\\"\" ssh-ed25519 AAAAC3",
+        ] {
+            assert!(lets_log_in(line), "{line}");
+        }
+        for line in [
+            "",
+            "# ssh-ed25519 AAAAC3",
+            "  # ssh-ed25519 AAAAC3",
+            "ssh-ed25519",
+            "ssh-ed25519 you@box",
+            "ssh-dss AAAAB3",
+            "command=\"ls -l\" ssh-ed25519 AAAAC3",
+            "cert-authority ssh-ed25519 AAAAC3",
+            "restrict,EXPIRY-TIME=\"20200101\" ssh-ed25519 AAAAC3",
+            "from=\"a ssh-ed25519 AAAAC3",
+        ] {
+            assert!(!lets_log_in(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_not_a_list_of_keys_adds_nothing() {
+        let mut t = host(Os::Linux);
+        t.http
+            .page("https://github.com/you.keys", "<html>Sorry</html>\n");
+        assert!(add_from_github(&mut t.ctx(), "you").is_err());
+        assert!(!t.home().join(".ssh/authorized_keys").exists());
     }
 
     #[test]
@@ -182,6 +325,15 @@ mod tests {
     }
 
     #[test]
+    fn windows_says_which_accounts_the_keys_are_for() {
+        let mut t = host(Os::Windows);
+        t.env.insert("USERNAME".into(), "boss".into());
+        add_from_github(&mut t.ctx(), "you").unwrap();
+        let out = t.output();
+        assert!(out.contains("administrators, such as boss"), "{out}");
+    }
+
+    #[test]
     fn windows_acl_uses_sids_not_names() {
         let mut t = host(Os::Windows);
         add_from_github(&mut t.ctx(), "you").unwrap();
@@ -209,7 +361,7 @@ mod tests {
             t.runner
                 .calls()
                 .iter()
-                .any(|c| c[0] == "chown" && c[1] == "you")
+                .any(|c| c[0] == "chown" && c.contains(&"you".to_owned()))
         );
     }
 

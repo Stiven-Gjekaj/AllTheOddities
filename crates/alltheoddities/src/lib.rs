@@ -15,6 +15,7 @@ pub mod oddity;
 pub mod profile;
 pub mod qr;
 pub mod run;
+pub mod session;
 pub mod state;
 #[cfg(test)]
 pub mod testing;
