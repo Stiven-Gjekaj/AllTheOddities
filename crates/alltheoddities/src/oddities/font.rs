@@ -132,7 +132,7 @@ fn would_unpack(ctx: &mut Ctx<'_>, archive: &Path, work: &Path) -> Result<()> {
 }
 
 fn install(ctx: &mut Ctx<'_>, arg: &str, work: &Path) -> Result<()> {
-    let nerd_name = !arg.contains(['/', '\\', '.']);
+    let nerd_name = !arg.contains(['/', '\\', '.']) && !Path::new(arg).exists();
     let source: PathBuf = if nerd_name {
         let file = if ctx.host.os == Os::Linux {
             format!("{arg}.tar.xz")
@@ -380,5 +380,13 @@ mod tests {
                 .join(".local/share/fonts/Mono-Regular.ttf")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_folder_that_exists_is_not_a_nerd_font() {
+        // Cargo starts a test in the folder of the crate, which has `src`.
+        let mut t = TestCtx::new(Os::MacOs);
+        assert_eq!(odd(&mut t, &["src"]), Exit::Failed);
+        assert!(t.output().contains("src has no .ttf"), "{}", t.output());
     }
 }
