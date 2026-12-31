@@ -256,7 +256,10 @@ fn commands(m: Manager, brew: &str, ids: &Ids) -> Option<(Vec<String>, Vec<Strin
         }
         Manager::Apt => {
             let p = ids.apt.as_ref()?;
-            (v(&["apt-get", "install", "-y", p]), v(&["dpkg", "-s", p]))
+            (
+                v(&["apt-get", "install", "-y", p]),
+                v(&["dpkg-query", "-W", "-f=${Status}", p]),
+            )
         }
         Manager::Dnf => {
             let p = ids.dnf.as_ref()?;
@@ -326,7 +329,11 @@ fn install(ctx: &mut Ctx<'_>, path: &std::path::Path) -> Result<Exit> {
             continue;
         };
         let check_refs: Vec<&str> = check.iter().skip(1).map(String::as_str).collect();
-        if ctx.query(&check[0], &check_refs).is_ok_and(|o| o.success()) {
+        // dpkg knows a package that was removed too: "deinstall ok config-files".
+        let installed = |o: crate::run::Output| {
+            o.success() && (m != Manager::Apt || o.stdout.trim_end().ends_with(" installed"))
+        };
+        if ctx.query(&check[0], &check_refs).is_ok_and(installed) {
             ctx.say(&format!("{name} is installed already."));
             continue;
         }
@@ -481,7 +488,7 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.distro = Some("debian".into());
         t.runner
-            .answer("dpkg", &[], Output::fail(1, "not installed"));
+            .answer("dpkg-query", &[], Output::fail(1, "not installed"));
         t.runner.answer("apt-get", &[], Output::ok(""));
         file(&t, r#"apps = ["git", "fd"]"#);
         odd(&mut t, &["install"]);
@@ -525,5 +532,22 @@ mod tests {
         odd(&mut t, &["init", "--dry-run"]);
         assert!(t.output().contains("would write"), "{}", t.output());
         assert!(!t.output().contains("Edit "), "{}", t.output());
+    }
+
+    #[test]
+    fn a_removed_debian_package_is_not_installed() {
+        for (status, count) in [
+            ("install ok installed", 0),
+            ("deinstall ok config-files", 1),
+            ("unknown ok not-installed", 1),
+        ] {
+            let mut t = TestCtx::new(Os::Linux);
+            t.distro = Some("debian".into());
+            t.runner.answer("dpkg-query", &[], Output::ok(status));
+            t.runner.answer("apt-get", &[], Output::ok(""));
+            file(&t, r#"apps = ["git"]"#);
+            assert_eq!(odd(&mut t, &["install"]), Exit::Done);
+            assert_eq!(installs(&t).len(), count, "{status}");
+        }
     }
 }
