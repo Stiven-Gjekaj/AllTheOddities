@@ -494,11 +494,12 @@ mod tests {
         }
         let win = super::identity(r"C:\Users\Ann Lee\k".as_ref(), Os::Windows);
         assert_eq!(win.unwrap(), "\"C:/Users/Ann Lee/k\"");
+        assert!(super::identity(r"/a\b".as_ref(), Os::Linux).is_err());
     }
 
     #[test]
     fn a_key_path_that_the_config_cannot_hold_stops_before_a_change() {
-        for name in ["a\"b", "a\nHost *", "a${HOME}", r"a\b"] {
+        for name in ["a\"b", "a\nHost *", "a${HOME}"] {
             let mut t = host(Os::Linux);
             let key = t.dir.path().join(name).to_string_lossy().into_owned();
             assert_eq!(odd(&mut t, &["--key", &key]), Exit::Failed, "{name}");
