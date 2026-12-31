@@ -67,15 +67,11 @@ impl Oddity for DualbootClock {
                 }
                 let undo = Undo::Run {
                     program: "timedatectl".into(),
-                    args: ["set-local-rtc", "0", "--adjust-system-clock"]
-                        .map(String::from)
-                        .to_vec(),
+                    args: ["set-local-rtc", "0"].map(String::from).to_vec(),
                 };
                 state::record(ctx, NAME, undo)?;
-                let out = ctx.change(
-                    "timedatectl",
-                    &["set-local-rtc", "1", "--adjust-system-clock"],
-                )?;
+                // With no --adjust-system-clock, only the hardware clock moves.
+                let out = ctx.change("timedatectl", &["set-local-rtc", "1"])?;
                 if !out.success() {
                     bail!("timedatectl failed: {}", out.reason());
                 }
@@ -144,10 +140,9 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.runner.answer("timedatectl", &[], Output::ok(""));
         odd(&mut t, &["--linux-local"]);
-        assert_eq!(
-            t.runner.calls()[0],
-            ["timedatectl", "set-local-rtc", "1", "--adjust-system-clock"]
-        );
+        let calls = t.runner.calls();
+        let last = calls.last().unwrap();
+        assert_eq!(last[..], ["timedatectl", "set-local-rtc", "1"]);
     }
 
     #[test]
@@ -157,7 +152,7 @@ mod tests {
         odd(&mut t, &["--linux-local"]);
         odd(&mut t, &["--undo"]);
         assert_eq!(
-            t.runner.calls().last().unwrap()[..3],
+            t.runner.calls().last().unwrap()[..],
             ["timedatectl", "set-local-rtc", "0"]
         );
     }
