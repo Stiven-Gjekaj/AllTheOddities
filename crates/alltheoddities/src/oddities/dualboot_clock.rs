@@ -8,7 +8,7 @@ use crate::ctx::Ctx;
 use crate::exit::Exit;
 use crate::host::Os;
 use crate::oddity::Oddity;
-use crate::state::{self, Undo};
+use crate::state;
 
 const NAME: &str = "dualboot-clock";
 const TZ_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
@@ -43,17 +43,13 @@ impl Oddity for DualbootClock {
                 // Windows keeps local time in the hardware clock, and Linux
                 // keeps UTC. This makes Windows keep UTC too.
                 let before = crate::winreg::read(ctx, TZ_KEY, "RealTimeIsUniversal")?;
-                if before.as_ref().map(|(_, d)| d.as_str()) == Some("0x1") {
+                if before.is_some_and(|(_, data)| data == "0x1") {
                     ctx.say("Windows keeps UTC in the hardware clock already.");
                     return Ok(Exit::Done);
                 }
-                state::record(
-                    ctx,
-                    NAME,
-                    crate::winreg::undo_step(TZ_KEY, "RealTimeIsUniversal", before),
-                )?;
-                crate::winreg::write(ctx, TZ_KEY, "RealTimeIsUniversal", "REG_DWORD", "0x1")?;
-                ctx.say(
+                let name = "RealTimeIsUniversal";
+                crate::winreg::set(ctx, NAME, TZ_KEY, name, "REG_DWORD", "0x1")?;
+                ctx.done(
                     "Windows keeps UTC in the hardware clock from the next restart, as Linux does.",
                 );
             }
@@ -65,17 +61,22 @@ impl Oddity for DualbootClock {
                     );
                     return Ok(Exit::Done);
                 }
-                let undo = Undo::Run {
-                    program: "timedatectl".into(),
-                    args: ["set-local-rtc", "0"].map(String::from).to_vec(),
-                };
-                state::record(ctx, NAME, undo)?;
-                // With no --adjust-system-clock, only the hardware clock moves.
-                let out = ctx.change("timedatectl", &["set-local-rtc", "1"])?;
-                if !out.success() {
-                    bail!("timedatectl failed: {}", out.reason());
+                let query = ["timedatectl", "show", "-p", "LocalRTC", "--value"];
+                if ctx.query(query[0], &query[1..])?.stdout.trim() == "yes" {
+                    ctx.say("Linux keeps local time in the hardware clock already.");
+                    return Ok(Exit::Done);
                 }
-                ctx.say("Linux keeps local time in the hardware clock, as Windows does.");
+                let undo = ["set-local-rtc", "0"].map(String::from).to_vec();
+                let undo = ("timedatectl", undo);
+                state::change_value(ctx, NAME, &query, undo, &mut |ctx| {
+                    // With no --adjust-system-clock, only the hardware clock moves.
+                    let out = ctx.change("timedatectl", &["set-local-rtc", "1"])?;
+                    if !out.success() {
+                        bail!("timedatectl failed: {}", out.reason());
+                    }
+                    Ok(())
+                })?;
+                ctx.done("Linux keeps local time in the hardware clock, as Windows does.");
             }
         }
         Ok(Exit::Done)
@@ -140,9 +141,35 @@ mod tests {
         let mut t = TestCtx::new(Os::Linux);
         t.runner.answer("timedatectl", &[], Output::ok(""));
         odd(&mut t, &["--linux-local"]);
-        let calls = t.runner.calls();
-        let last = calls.last().unwrap();
-        assert_eq!(last[..], ["timedatectl", "set-local-rtc", "1"]);
+        let set = ["timedatectl", "set-local-rtc", "1"];
+        assert!(t.runner.calls().iter().any(|c| *c == set));
+    }
+
+    #[test]
+    fn undo_keeps_local_time_that_was_there_before() {
+        let mut t = TestCtx::new(Os::Linux);
+        t.runner
+            .answer("timedatectl", &["show"], Output::ok("yes\n"));
+        assert_eq!(odd(&mut t, &["--linux-local"]), Exit::Done);
+        assert!(t.output().contains("already"), "{}", t.output());
+        assert_eq!(state::steps(&t.ctx(), NAME).unwrap(), []);
+    }
+
+    #[test]
+    fn undo_keeps_a_value_that_the_person_set_later() {
+        let mut t = TestCtx::new(Os::Windows);
+        let value =
+            |v: &str| Output::ok(&format!("    RealTimeIsUniversal    REG_DWORD    {v}\r\n"));
+        t.runner.answer("reg", &["add"], Output::ok(""));
+        t.runner.answer("reg", &["query"], value("0x1"));
+        // The run reads the old value three times before the change.
+        for _ in 0..3 {
+            t.runner.answer_once("reg", &["query"], value("0x0"));
+        }
+        assert_eq!(odd(&mut t, &[]), Exit::Done);
+        t.runner.answer("reg", &["query"], value("0x2"));
+        assert_eq!(odd(&mut t, &["--undo"]), Exit::Failed);
+        assert!(t.output().contains("changed after"), "{}", t.output());
     }
 
     #[test]
