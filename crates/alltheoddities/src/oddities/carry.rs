@@ -174,11 +174,82 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The archives of odd in a folder, oldest first. Taildrop adds a number to the
+/// name of a file that came later: `odd-carry (1).tar`.
+fn archives(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let number = name.strip_prefix("odd-carry")?.strip_suffix(".tar")?;
+            let number = number.split(|c: char| !c.is_ascii_digit());
+            Some((number.filter_map(|n| n.parse().ok()).collect(), e.path()))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Moves a file or a folder to a name that is free beside it.
+fn set_aside(from: &Path, name: &str) -> Result<PathBuf> {
+    let free = |n: u32| match n {
+        0 => from.with_file_name(name),
+        n => from.with_file_name(format!("{name}-{n}")),
+    };
+    let to = (0..)
+        .map(free)
+        .find(|p| p.symlink_metadata().is_err())
+        .unwrap_or_default();
+    std::fs::rename(from, &to).with_context(|| format!("could not move {}", from.display()))?;
+    Ok(to)
+}
+
+/// Unpacks the archives into a new folder, which then takes the place of
+/// `files`. So `files` holds only what came last. Files of an earlier receive
+/// that the person did not apply go into a folder of their own.
+fn unpack(ctx: &mut Ctx<'_>, tars: &[PathBuf], files: &Path) -> Result<()> {
+    let new = files.with_file_name("new");
+    // A run that stopped can leave it. Its archives are still there.
+    if new.exists() {
+        ctx.remove_dir(&new)?;
+    }
+    ctx.make_dir(&new)?;
+    let new_s = new.to_string_lossy().into_owned();
+    for tar in tars {
+        let t = tar.to_string_lossy().into_owned();
+        let out = ctx.change("tar", &["-xf", &t, "-C", &new_s])?;
+        if !out.success() {
+            bail!("tar could not unpack {t}: {}", out.reason());
+        }
+    }
+    let mut earlier = Vec::new();
+    walk(files, files, &mut earlier);
+    if ctx.dry_run {
+        return Ok(());
+    }
+    if !earlier.is_empty() {
+        let to = set_aside(files, "earlier")?;
+        ctx.say(&format!(
+            "The files of an earlier receive are now in {}.",
+            to.display()
+        ));
+    } else if files.exists() {
+        ctx.remove_dir(files)?;
+    }
+    std::fs::rename(&new, files).with_context(|| format!("could not make {}", files.display()))?;
+    for tar in tars {
+        ctx.remove_file(tar)?;
+    }
+    Ok(())
+}
+
 fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     let cli = tailscale(ctx)?;
     let staging = ctx.state_dir.join("carry");
     let files_dir = staging.join("files");
-    ctx.make_dir(&files_dir)?;
+    ctx.make_dir(&staging)?;
     let staging_s = staging.to_string_lossy().into_owned();
     ctx.say("Waiting for the files. Run odd carry send on the other computer.");
     if ctx.interactive(
@@ -189,27 +260,12 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
         bail!("Taildrop could not receive the files");
     }
     let _lock = (!ctx.dry_run).then(|| state::lock(ctx));
-    let tars: Vec<PathBuf> = std::fs::read_dir(&staging)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name().is_some_and(|n| {
-                        n.to_string_lossy().starts_with("odd-carry")
-                            && n.to_string_lossy().ends_with(".tar")
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let files_s = files_dir.to_string_lossy().into_owned();
-    for tar in tars {
-        let t = tar.to_string_lossy().into_owned();
-        let out = ctx.change("tar", &["-xf", &t, "-C", &files_s])?;
-        if !out.success() {
-            bail!("tar could not unpack {t}: {}", out.reason());
+    let tars = archives(&staging);
+    if !tars.is_empty() {
+        unpack(ctx, &tars, &files_dir)?;
+        if ctx.dry_run {
+            return Ok(Exit::Done);
         }
-        ctx.remove_file(&tar)?;
     }
     ctx.give_to_person(&staging);
     let mut rels = Vec::new();
@@ -228,13 +284,20 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
         return Ok(Exit::Done);
     }
     let home = ctx.home.clone();
+    // Files that came in an earlier run do not go over a newer file.
+    let came = tars.is_empty().then(|| modified(&files_dir)).flatten();
     let mut kept = Vec::new();
     for r in &rels {
-        if let Err(why) = apply_file(ctx, &files_dir.join(r), &home.join(r)) {
+        if came.is_some() && modified(&home.join(r)) > came {
+            let why = "it changed after the files came. Send them again to replace it";
+            kept.push(format!("{}: {why}", r.display()));
+        } else if let Err(why) = apply_file(ctx, &files_dir.join(r), &home.join(r)) {
             kept.push(format!("{}: {why:#}", r.display()));
         }
     }
     if kept.is_empty() {
+        // The next receive must not apply them again.
+        ctx.remove_dir(&files_dir)?;
         ctx.done("The files are in your home directory. odd carry --undo puts back the old ones.");
         return Ok(Exit::Done);
     }
@@ -242,7 +305,16 @@ fn receive(ctx: &mut Ctx<'_>, apply: bool) -> Result<Exit> {
     for line in &kept {
         ctx.say(&format!("  {line}"));
     }
+    if !ctx.dry_run {
+        let to = set_aside(&files_dir, "not-copied")?;
+        ctx.say(&format!("What came is in {}.", to.display()));
+    }
     Ok(Exit::Failed)
+}
+
+/// The time of the last change of a file. None when there is no file.
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    path.metadata().and_then(|m| m.modified()).ok()
 }
 
 /// Copies one file that came into the home directory. An error is the reason
@@ -289,6 +361,16 @@ mod tests {
         t.runner.with_path(&["tailscale"]);
         t.runner.answer("tailscale", &[], Output::ok(""));
         t.runner.answer("tar", &[], Output::ok(""));
+        // A fake archive has one line for each file: its path, `=`, its text.
+        t.runner.effect("tar", |args| {
+            let ["-xf", archive, "-C", dir] = args else {
+                return;
+            };
+            for line in std::fs::read_to_string(archive).unwrap().lines() {
+                let (path, text) = line.split_once('=').unwrap();
+                put(&Path::new(dir).join(path), format!("{text}\n").as_bytes());
+            }
+        });
         for f in [
             ".gitconfig",
             ".gitconfig-work",
@@ -367,12 +449,22 @@ mod tests {
         assert!(calls[1][3].ends_with("odd-carry.tar"));
     }
 
+    fn put(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn text(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// An archive that Taildrop put into the staging folder.
+    fn came(t: &TestCtx, name: &str, files: &str) {
+        put(&t.state_dir().join("carry").join(name), files.as_bytes());
+    }
+
     fn received(t: &TestCtx) {
-        let staging = t.state_dir().join("carry");
-        std::fs::create_dir_all(staging.join("files/.ssh")).unwrap();
-        std::fs::write(staging.join("odd-carry.tar"), "tar").unwrap();
-        std::fs::write(staging.join("files/.ssh/config"), "Host new\n").unwrap();
-        std::fs::write(staging.join("files/.gitconfig"), "[user]\n").unwrap();
+        came(t, TAR, ".ssh/config=Host new\n.gitconfig=[user]\n");
     }
 
     #[test]
@@ -464,6 +556,7 @@ mod tests {
     fn a_file_that_is_not_copied_is_named_and_exits_1() {
         let mut t = host();
         received(&t);
+        odd(&mut t, &["receive"]);
         let latin1 = b"# Caf\xe9\n";
         // One file that came, and one file of the person, are not UTF-8.
         std::fs::write(t.state_dir().join("carry/files/.profile"), latin1).unwrap();
@@ -478,5 +571,55 @@ mod tests {
         assert_eq!(std::fs::read_to_string(config).unwrap(), "Host new\n");
         odd(&mut t, &["--undo"]);
         assert_eq!(std::fs::read(t.home().join(".gitconfig")).unwrap(), latin1);
+    }
+
+    #[test]
+    fn a_second_receive_does_not_apply_the_files_of_the_first() {
+        let mut t = host();
+        for unpacked_only in [false, true] {
+            came(&t, TAR, ".zshrc=old");
+            let first: &[&str] = match unpacked_only {
+                true => &["receive"],
+                false => &["receive", "--apply"],
+            };
+            assert_eq!(odd(&mut t, first), Exit::Done);
+            put(&t.home().join(".zshrc"), b"newer work of the person\n");
+            came(&t, TAR, ".gitconfig=new");
+            assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+            assert_eq!(text(t.home().join(".zshrc")), "newer work of the person\n");
+            assert_eq!(text(t.home().join(".gitconfig")), "new\n");
+        }
+        // The files that the person did not apply are not lost.
+        let earlier = t.state_dir().join("carry/earlier/.zshrc");
+        assert_eq!(text(earlier), "old\n");
+    }
+
+    #[test]
+    fn files_that_wait_do_not_go_over_a_newer_file() {
+        let mut t = host();
+        received(&t);
+        odd(&mut t, &["receive"]);
+        let config = t.home().join(".gitconfig");
+        put(&config, b"mine\n");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&config).unwrap();
+        file.set_modified(later).unwrap();
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Failed);
+        assert_eq!(text(config), "mine\n");
+        assert_eq!(text(t.home().join(".ssh/config")), "Host new\n");
+        assert!(t.output().contains("changed after the files came"));
+        let left = t.state_dir().join("carry/not-copied/.gitconfig");
+        assert_eq!(text(left), "[user]\n");
+    }
+
+    #[test]
+    fn the_newest_archive_wins() {
+        let mut t = host();
+        for n in ["", " (2)", " (10)", " (1)"] {
+            came(&t, &format!("odd-carry{n}.tar"), &format!(".zshrc=n{n}"));
+        }
+        assert_eq!(odd(&mut t, &["receive", "--apply"]), Exit::Done);
+        assert_eq!(text(t.home().join(".zshrc")), "n (10)\n");
+        assert!(!t.state_dir().join("carry/files").exists());
     }
 }

@@ -16,12 +16,16 @@ use crate::run::{Output, Runner};
 /// answer is for one call only.
 type Answer = (String, Vec<String>, Output, bool);
 
+/// What a fake program does with its arguments.
+type Effect = Box<dyn Fn(&[&str])>;
+
 /// A runner that records each call and gives prepared answers.
 #[derive(Default)]
 pub struct FakeRunner {
     answers: RefCell<Vec<Answer>>,
     calls: RefCell<Vec<Vec<String>>>,
     path: RefCell<Vec<String>>,
+    effects: RefCell<Vec<(String, Effect)>>,
 }
 
 impl FakeRunner {
@@ -46,6 +50,14 @@ impl FakeRunner {
             .push((program.to_owned(), prefix, out, true));
     }
 
+    /// What `program` does at each call, such as the files that `tar` unpacks.
+    /// The program also needs an answer.
+    pub fn effect(&self, program: &str, does: impl Fn(&[&str]) + 'static) {
+        self.effects
+            .borrow_mut()
+            .push((program.to_owned(), Box::new(does)));
+    }
+
     pub fn with_path(&self, programs: &[&str]) {
         self.path
             .borrow_mut()
@@ -62,6 +74,9 @@ impl Runner for FakeRunner {
         let mut call = vec![program.to_owned()];
         call.extend(args.iter().map(|s| (*s).to_owned()));
         self.calls.borrow_mut().push(call.clone());
+        for (_, does) in self.effects.borrow().iter().filter(|(p, _)| p == program) {
+            does(args);
+        }
         let mut answers = self.answers.borrow_mut();
         let best = answers
             .iter()
