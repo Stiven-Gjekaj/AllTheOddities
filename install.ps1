@@ -12,6 +12,11 @@
 
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$OddArgs)
 
+# With irm | iex, this text runs in the window of the person. The block keeps
+# the settings, the function and the variables away from that window.
+& {
+param([string[]]$OddArgs)
+
 # Downloads odd into $dir and checks it. Gives the path, or $null when the
 # checksum does not match. It writes nothing else to the output, so the
 # caller gets the path only.
@@ -102,3 +107,4 @@ try {
 # With irm | iex, exit would close the window of the person. So exit only
 # when the script runs as a file.
 if ($PSCommandPath) { exit $code }
+} $OddArgs
